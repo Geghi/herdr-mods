@@ -2,7 +2,7 @@
 // Works on this machine and on ssh machines (reads with readTextFile {on}, git and saves through exec there).
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, run, home, exec, readTextFile, writeTextFile, theme, settings, window as hwin, props, shared, nextCommand, checking } from "herdr";
+import { spaces, panes, focused, run, home, exec, hc, notify, readTextFile, writeTextFile, theme, settings, window as hwin, props, shared, nextCommand, checking } from "herdr";
 import { gitIn, repoRoot, branches, workingChanges, syncState, fetchRemote, pullMerge, pushBranch, stage, unstage, discard, changedFiles, mergeBase, aheadBehind, fileDiff, unifiedRows, splitRows, textAsAdded, commits, layoutGraph, buildTree, relTime, EMPTY_TREE } from "./git.js";
 import { fileIcon } from "./icons.js";
 import { searchFiles, listFiles, fuzzy } from "./search.js";
@@ -92,6 +92,55 @@ function utf8Base64(text) {
 }
 
 const CHUNK = 60000; // Keeps each argument well under Linux's 128 KiB per-argument limit.
+
+async function downloadRemote(path, on) {
+  const machines = await hc(["machine", "ls", "--json"]);
+  if (machines.code !== 0) throw new Error(machines.stderr.trim() || "Cannot list SSH machines");
+  const machine = JSON.parse(machines.stdout).machines.find(m => m.name === on);
+  if (!machine?.target || machine.via || machine.target.startsWith("-")) {
+    throw new Error("This machine has no direct Windows SSH target");
+  }
+
+  const name = path.split("/").pop();
+  const source = machine.target + ":" + path.replace(/[\\*?\[\]]/g, "\\$&");
+  const payload = utf8Base64(JSON.stringify({ name, source })).data;
+  const script = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$file = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json
+$name = $file.name
+if ($name.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $name -match '[. ]$|^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(\\.|$)') {
+  throw 'This file name is invalid on Windows.'
+}
+$folders = Get-ItemProperty -LiteralPath 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders'
+$folder = $folders.'{374DE290-123F-4565-9164-39C4925E467B}'
+if ($folder) { $folder = [Environment]::ExpandEnvironmentVariables($folder) }
+else { $folder = Join-Path $env:USERPROFILE 'Downloads' }
+[void][IO.Directory]::CreateDirectory($folder)
+$temp = Join-Path $folder ('.herdr-' + [guid]::NewGuid() + '.part')
+try {
+  scp.exe -B -o ConnectTimeout=10 -- $file.source $temp
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  $destination = Join-Path $folder $name
+  $stem = [IO.Path]::GetFileNameWithoutExtension($name)
+  $extension = [IO.Path]::GetExtension($name)
+  for ($index = 1; $true; $index++) {
+    try { [IO.File]::Move($temp, $destination); break }
+    catch {
+      if (-not (Test-Path -LiteralPath $destination)) { throw }
+      $destination = Join-Path $folder ("$stem ($index)$extension")
+    }
+  }
+  $destination
+} finally {
+  if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+}
+`;
+  const result = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { on: null, timeout: 600000 });
+  if (result.code !== 0) throw new Error(result.stderr.trim().split(/\r?\n/)[0] || "SCP transfer failed");
+  return result.stdout.trim();
+}
+
 async function saveRemote(path, text, on) {
   const { data, bytes } = utf8Base64(text);
   const tmp = `${path}.herdr-save-${Date.now().toString(36)}`;
@@ -252,7 +301,13 @@ export default class Code extends View {
     const list = panes();
     for (const tab of space.tabs) {
       const p = list.find(p => p.tab === tab.id && p.terminal && p.cwd);
-      if (p) return p.cwd;
+      if (p) {
+        // Linux can report the old cwd after its directory has been recreated.
+        if (space.machine && p.cwd.endsWith(" (deleted)")) {
+          return space.folder || p.cwd.slice(0, -" (deleted)".length);
+        }
+        return p.cwd;
+      }
     }
     return space.folder || null;
   }
@@ -1325,6 +1380,25 @@ export default class Code extends View {
   }
 
   // ---- sidebars ----
+  download(path, on, cx) {
+    const key = JSON.stringify([on, path]);
+    this.downloads ??= new Set();
+    if (this.downloads.has(key)) return;
+    this.downloads.add(key);
+    notify({ title: "Download started", body: path.split("/").pop() });
+    cx.spawn(async cx => {
+      try {
+        const destination = await downloadRemote(path, on);
+        notify({ title: "Downloaded to Windows", body: destination, level: "success" });
+      } catch (error) {
+        notify({ title: "Download failed", body: String(error), level: "error" });
+      } finally {
+        this.downloads.delete(key);
+        cx.notify();
+      }
+    });
+  }
+
   explorerRows(prefix, depth, out, t) {
     if (depth > 30) return out;
     const current = this.docs[this.active];
@@ -1340,7 +1414,9 @@ export default class Code extends View {
         .on_click((_e, cx) => { this.treeSel = { rel, dir: entry.dir }; entry.dir ? this.toggle(rel, cx) : this.open(abs, this.on, cx, true); })
         .child(entry.dir ? svg(`mods/code/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim) : div().w(11).flex_none())
         .child(entry.dir ? div().w(26).flex_none().flex().justify_center().child(svg("mods/code/folder.svg").size(14).text_color(t.accent)) : this.badge(entry.name))
-        .child(div().flex_1().min_w(0).truncate().text_color(selected ? t.foreground : t.muted).child(entry.name)));
+        .child(div().flex_1().min_w(0).truncate().text_color(selected ? t.foreground : t.muted).child(entry.name))
+        .when(!entry.dir && Boolean(this.on) && hwin()?.platform === "windows", row => row.child(
+          this.iconBtn(t, `download-${rel}`, "download", "Scarica su Windows", cx => this.download(abs, this.on, cx)))));
       if (entry.dir && open) this.explorerRows(rel, depth + 1, out, t);
     }
     return out;
@@ -1358,7 +1434,7 @@ export default class Code extends View {
       .child(this.section(t, `EXPLORER · ${this.root ? base(this.root) || this.root : ""}`, this.root ? [
         this.iconBtn(t, "new-file", "file-plus", "New file…", cx => this.startCreate("file", cx)),
         this.iconBtn(t, "new-folder", "folder-plus", "New folder…", cx => this.startCreate("folder", cx)),
-        this.iconBtn(t, "tree-refresh", "refresh", "Refresh", cx => this.loadTree(cx))] : []))
+        this.iconBtn(t, "tree-refresh", "refresh", "Refresh", cx => this.refreshAll(cx))] : []))
       .child(v_flex().id("tree").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.treeScroll).px(4).pb(6).text_size(13).children(this.explorerRowsRevealed(t))
         .when(Boolean(this.treeError) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim)
           .child(this.treeError || (this.root ? "Loading…" : "No folder")))));

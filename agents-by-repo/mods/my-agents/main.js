@@ -6,11 +6,12 @@ import { agents, terminals, panes, focused, spaces, run, exec, theme, shared, se
 
 // Where a space is: its first terminal's live folder (as the Spaces sidebar reads it), else its folder.
 function spacePlace(sp, ps) {
+  if (sp.folder) return sp.folder;
   for (const tab of sp.tabs) {
     const p = ps.find((p) => p.tab === tab.id && p.terminal && p.cwd);
     if (p) return p.cwd;
   }
-  return sp.folder || "";
+  return "";
 }
 const baseName = (path) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
 // A repo's name from its git folder (the folder holding .git, or a bare repo's own name).
