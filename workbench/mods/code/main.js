@@ -103,42 +103,39 @@ async function downloadRemote(path, on) {
 
   const name = path.split("/").pop();
   const source = machine.target + ":" + path.replace(/[\\*?\[\]]/g, "\\$&");
-  const payload = utf8Base64(JSON.stringify({ name, source })).data;
-  const script = `
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$file = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json
-$name = $file.name
-if ($name.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $name -match '[. ]$|^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(\\.|$)') {
-  throw 'This file name is invalid on Windows.'
-}
-$folders = Get-ItemProperty -LiteralPath 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders'
-$folder = $folders.'{374DE290-123F-4565-9164-39C4925E467B}'
-if ($folder) { $folder = [Environment]::ExpandEnvironmentVariables($folder) }
-else { $folder = Join-Path $env:USERPROFILE 'Downloads' }
+  // Three separate steps, never one PowerShell script that runs scp: Norton's behavioral
+  // protection (IDP.HELU.PLN88) kills powershell -Command scripts that launch ssh/scp.
+  const ps = async (body, ...args) => {
+    const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command",
+      "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & { " + body + " } " + args.map(psQuote).join(" ")], { on: null });
+    if (r.code !== 0) throw new Error(r.stderr.trim().split(/\r?\n/)[0] || "Download failed");
+    return r.stdout.trim();
+  };
+
+  // 1. Validate the name and find the Downloads folder.
+  const temp = await ps(`param($name)
+if ($name.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $name -match '[. ]$|^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(\\.|$)') { throw 'This file name is invalid on Windows.' }
+$folder = (Get-ItemProperty -LiteralPath 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders').'{374DE290-123F-4565-9164-39C4925E467B}'
+if ($folder) { $folder = [Environment]::ExpandEnvironmentVariables($folder) } else { $folder = Join-Path $env:USERPROFILE 'Downloads' }
 [void][IO.Directory]::CreateDirectory($folder)
-$temp = Join-Path $folder ('.herdr-' + [guid]::NewGuid() + '.part')
-try {
-  scp.exe -B -o ConnectTimeout=10 -- $file.source $temp
-  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-  $destination = Join-Path $folder $name
-  $stem = [IO.Path]::GetFileNameWithoutExtension($name)
-  $extension = [IO.Path]::GetExtension($name)
-  for ($index = 1; $true; $index++) {
-    try { [IO.File]::Move($temp, $destination); break }
-    catch {
-      if (-not (Test-Path -LiteralPath $destination)) { throw }
-      $destination = Join-Path $folder ("$stem ($index)$extension")
-    }
-  }
-  $destination
-} finally {
-  if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+Join-Path $folder ('.herdr-' + [guid]::NewGuid() + '.part')`, name);
+
+  // 2. Copy with scp.exe directly, 3. move into place without overwriting.
+  try {
+    const copy = await exec("scp.exe", ["-B", "-o", "ConnectTimeout=10", "--", source, temp], { on: null, timeout: 600000 });
+    if (copy.code !== 0) throw new Error(copy.stderr.trim().split(/\r?\n/)[0] || "SCP transfer failed");
+    return await ps(`param($temp, $name)
+$folder = Split-Path -LiteralPath $temp
+$destination = Join-Path $folder $name
+$stem = [IO.Path]::GetFileNameWithoutExtension($name); $extension = [IO.Path]::GetExtension($name)
+for ($index = 1; $true; $index++) {
+  try { [IO.File]::Move($temp, $destination); break }
+  catch { if (-not (Test-Path -LiteralPath $destination)) { throw }; $destination = Join-Path $folder ("$stem ($index)$extension") }
 }
-`;
-  const result = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { on: null, timeout: 600000 });
-  if (result.code !== 0) throw new Error(result.stderr.trim().split(/\r?\n/)[0] || "SCP transfer failed");
-  return result.stdout.trim();
+$destination`, temp, name);
+  } finally {
+    await ps(`param($temp) if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }`, temp).catch(() => {});
+  }
 }
 
 async function saveRemote(path, text, on) {
