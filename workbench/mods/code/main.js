@@ -93,13 +93,94 @@ function utf8Base64(text) {
 
 const CHUNK = 60000; // Keeps each argument well under Linux's 128 KiB per-argument limit.
 
-async function downloadRemote(path, on) {
+// The ssh target scp can reach directly (no jump host).
+async function sshMachine(on) {
   const machines = await hc(["machine", "ls", "--json"]);
   if (machines.code !== 0) throw new Error(machines.stderr.trim() || "Cannot list SSH machines");
   const machine = JSON.parse(machines.stdout).machines.find(m => m.name === on);
   if (!machine?.target || machine.via || machine.target.startsWith("-")) {
-    throw new Error("This machine has no direct Windows SSH target");
+    throw new Error("This machine has no direct SSH target");
   }
+  return machine;
+}
+
+// ---- files dropped from this computer: copied into dir (on `on`), never overwriting ("name (1).ext") ----
+const UNIQUE_SH = 'case "$n" in ?*.*) if [ -d "$s" ]; then stem=$n; ext=; else stem=${n%.*}; ext=.${n##*.}; fi ;; *) stem=$n; ext= ;; esac; ' +
+  't="$d/$n"; i=1; while [ -e "$t" ] || [ -L "$t" ]; do t="$d/$stem ($i)$ext"; i=$((i+1)); done; ';
+const UNIQUE_PS = "if (Test-Path -LiteralPath $s -PathType Container) { $stem = $n; $ext = '' } else { $stem = [IO.Path]::GetFileNameWithoutExtension($n); $ext = [IO.Path]::GetExtension($n) }; " +
+  "$t = Join-Path $d $n; $i = 1; while (Test-Path -LiteralPath $t) { $t = Join-Path $d ($stem + ' (' + $i + ')' + $ext); $i++ }; ";
+const firstLine = (r, fallback) => r.stderr.trim().split(/\r?\n/)[0] || fallback;
+
+async function uploadDropped(sources, dir, on) {
+  const localWindows = hwin()?.platform === "windows";
+  sources = sources.map(s => s.replace(/[\\/]+$/, "")).filter(Boolean);
+  if (!on) {
+    const norm = p => p.replace(/\\/g, "/").toLowerCase() + "/";
+    if (sources.some(s => norm(dir).startsWith(norm(s)))) throw new Error("Can't copy a folder into itself");
+    if (localWindows) {
+      const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command",
+        "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & { param($d) foreach ($s in $args) { $n = Split-Path -Leaf $s; " + UNIQUE_PS +
+        "Copy-Item -LiteralPath $s -Destination $t -Recurse; $t } } " + [dir, ...sources].map(psQuote).join(" ")], { timeout: 600000 });
+      if (r.code !== 0) throw new Error(firstLine(r, "Copy failed"));
+      return r.stdout.trim().split(/\r?\n/);
+    }
+    const r = await exec("sh", ["-c", 'd=$1; shift; for s; do n=${s##*/}; ' + UNIQUE_SH + 'cp -R -- "$s" "$t" || exit 1; printf "%s\\n" "$t"; done', "code", dir, ...sources], { timeout: 600000 });
+    if (r.code !== 0) throw new Error(firstLine(r, "Copy failed"));
+    return r.stdout.trim().split("\n");
+  }
+  // Another machine: scp each item to a temporary name in its home, then move it into place there.
+  const machine = await sshMachine(on);
+  const done = [];
+  for (const [index, src] of sources.entries()) {
+    const tmp = `.herdr-upload-${Date.now().toString(36)}-${index}`, name = base(src);
+    // scp runs directly, never from a PowerShell script (Norton kills powershell scripts that launch ssh/scp).
+    const copy = await exec(localWindows ? "scp.exe" : "scp", ["-B", "-r", "-o", "ConnectTimeout=10", "--", src, `${machine.target}:${tmp}`], { on: null, timeout: 600000 });
+    if (copy.code !== 0) throw new Error(firstLine(copy, "SCP transfer failed"));
+    let r;
+    try {
+      r = await exec("sh", ["-c", 's="$HOME/$1"; d=$2; n=$3; ' + UNIQUE_SH + 'mv -- "$s" "$t" || { rm -rf -- "$s"; exit 1; }; printf %s "$t"', "code", tmp, dir, name], { on });
+    } catch (e) {
+      if (!String(e).includes("program not found")) throw e;
+      r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command",
+        "$ErrorActionPreference = 'Stop'; & { param($tmp, $d, $n) $s = Join-Path $HOME $tmp; " + UNIQUE_PS + "Move-Item -LiteralPath $s -Destination $t; $t } " + [tmp, dir, name].map(psQuote).join(" ")], { on });
+    }
+    if (r.code !== 0) throw new Error(firstLine(r, "Upload failed"));
+    done.push(r.stdout.trim());
+  }
+  return done;
+}
+
+// ---- explorer file operations (here or on the space's machine; sh, else PowerShell) ----
+async function fsRun(on, sh, ps, args) {
+  const windows = async () => {
+    const r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command",
+      "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & { " + ps + " } " + args.map(psQuote).join(" ")], { on, timeout: 600000 });
+    if (r.code !== 0) throw new Error(firstLine(r, "It didn't work"));
+    return r.stdout.trim();
+  };
+  if (!on && hwin()?.platform === "windows") return windows();
+  let r;
+  try { r = await exec("sh", ["-c", sh, "code", ...args], { on, timeout: 600000 }); }
+  catch (e) {
+    if (on && String(e).includes("program not found")) return windows();
+    throw e;
+  }
+  if (r.code !== 0) throw new Error(firstLine(r, "It didn't work"));
+  return r.stdout.trim();
+}
+const TAKEN = "A file or folder with that name already exists";
+const renameEntry = (from, to, on) => fsRun(on,
+  `if [ -e "$2" ] || [ -L "$2" ]; then echo "${TAKEN}" >&2; exit 1; fi; mv -- "$1" "$2"`,
+  `param($a, $b) if ((Test-Path -LiteralPath $b) -and $a -ne $b) { throw '${TAKEN}' }; Move-Item -LiteralPath $a -Destination $b`, [from, to]);
+const deleteEntry = (path, on) => fsRun(on, 'rm -rf -- "$1"', "param($p) Remove-Item -LiteralPath $p -Recurse -Force", [path]);
+// Copies (or moves) src into dir with a free name; resolves with the new path.
+const pasteEntry = (src, dir, move, on) => fsRun(on,
+  's=$1; d=$2; n=${s##*/}; ' + UNIQUE_SH + 'if [ "$3" = m ]; then mv -- "$s" "$t"; else cp -R -- "$s" "$t"; fi && printf %s "$t"',
+  "param($s, $d, $m) $n = Split-Path -Leaf $s; " + UNIQUE_PS + "if ($m -eq 'm') { Move-Item -LiteralPath $s -Destination $t } else { Copy-Item -LiteralPath $s -Destination $t -Recurse }; $t",
+  [src, dir, move ? "m" : "c"]);
+
+async function downloadRemote(path, on) {
+  const machine = await sshMachine(on);
 
   const name = path.split("/").pop();
   const source = machine.target + ":" + path.replace(/[\\*?\[\]]/g, "\\$&");
@@ -202,6 +283,12 @@ export default class Code extends View {
     this.newName = InputState.new({ placeholder: "Name (a/b.txt makes folders)" });
     this.newName.on("submit", (_e, cx) => this.finishCreate(cx));
     this.newName.on("blur", (_e, cx) => this.cancelCreate(cx));
+    // Explorer right-click menu { target: {rel, dir}, x, y }, inline rename { rel, dir, busy, error },
+    // cut/copy clipboard { path, on, move } and delete confirmation { rel, dir }.
+    this.ctxMenu = null; this.ctxPending = null; this.renaming = null; this.clip = null; this.treeConfirm = null; this.sideH = 0;
+    this.renameInput = InputState.new({ placeholder: "New name" });
+    this.renameInput.on("submit", (_e, cx) => this.finishRename(cx));
+    this.renameInput.on("blur", (_e, cx) => { if (this.renaming && !this.renaming.busy) { this.renaming = null; cx.notify(); } });
     // Search in files: options, inputs and the last results.
     this.grep = { matchCase: false, word: false, regex: false, ignore: true, details: true, tree: true, loading: false, error: null,
       results: null, seq: 0, folded: new Set(), took: 0 };
@@ -1376,7 +1463,175 @@ export default class Code extends View {
       .child(v_flex().id("f-results").flex_1().min_h(0).overflow_y_scrollbar().px(4).pb(6).text_size(13).children(rows));
   }
 
+  // ---- explorer right-click menu (VS Code-like) ----
+  absOf(rel) { return rel ? `${this.root}/${rel}` : this.root; }
+  // A path as the machine writes it: backslashes on local Windows.
+  shownPath(p, on) { return !on && hwin()?.platform === "windows" ? p.replace(/\//g, "\\") : p; }
+  parentOf(rel) { return rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : ""; }
+
+  ctxItems(target) {
+    const { rel, dir } = target, abs = this.absOf(rel), on = this.on, isRoot = !rel;
+    const folder = dir ? rel : this.parentOf(rel);
+    const items = [];
+    const copy = (label, text) => ({ label, run: cx => { cx.write_to_clipboard(text); this.message = `Copied ${text}`; } });
+    if (!dir) items.push({ label: "Open", run: cx => this.open(abs, on, cx, true) });
+    if (dir) items.push(
+      { label: "New File…", run: cx => { this.treeSel = { rel, dir: true }; this.startCreate("file", cx); } },
+      { label: "New Folder…", run: cx => { this.treeSel = { rel, dir: true }; this.startCreate("folder", cx); } });
+    items.push({ label: "Open in Terminal", run: () => run("tab.new", { space: this.space, folder: this.absOf(folder) }) });
+    if (!dir && on && hwin()?.platform === "windows") items.push({ label: "Download to Windows", run: cx => this.download(abs, on, cx) });
+    items.push("-");
+    if (!isRoot) items.push(
+      { label: "Cut", hint: "", run: () => { this.clip = { path: abs, on, move: true }; this.message = `Cut ${base(abs)}`; } },
+      { label: "Copy", run: () => { this.clip = { path: abs, on, move: false }; this.message = `Copied ${base(abs)}`; } });
+    if (this.clip) items.push({ label: `Paste ${base(this.clip.path)}`, disabled: this.clip.on !== on, run: cx => this.paste(folder, cx) });
+    if (items[items.length - 1] !== "-") items.push("-");
+    items.push(copy("Copy Path", this.shownPath(abs, on)));
+    if (!isRoot) items.push(copy("Copy Relative Path", rel), copy("Copy Name", base(rel)));
+    if (!isRoot) items.push("-",
+      { label: "Rename…", run: cx => this.startRename(target, cx) },
+      { label: "Delete", danger: true, run: () => { this.treeConfirm = { rel, dir }; } });
+    else items.push("-",
+      { label: "Refresh", run: cx => this.refreshAll(cx) },
+      { label: "Collapse All", run: cx => { this.folders = new Set(); this.entries = new Map([["", this.entries.get("") ?? []]]); this.persist(); } });
+    return items;
+  }
+
+  startRename(target, cx) {
+    this.renaming = { ...target, busy: false, error: null };
+    const name = base(target.rel);
+    this.renameInput.set_value(name); this.renameInput.focus();
+    cx.timer.after(50, () => { if (this.renaming) this.renameInput.focus(); });   // the field exists only from the next frame
+    cx.notify();
+  }
+
+  finishRename(cx) {
+    const r = this.renaming;
+    if (!r || r.busy) return;
+    const name = this.renameInput.value().trim();
+    if (!name || name === base(r.rel)) { this.renaming = null; cx.notify(); return; }
+    if (name === "." || name === ".." || /[\0\\/:*?"<>|]/.test(name)) { r.error = "Not a valid name"; cx.notify(); return; }
+    const parent = this.parentOf(r.rel), rel = parent ? `${parent}/${name}` : name;
+    const from = this.absOf(r.rel), to = this.absOf(rel), on = this.on, root = this.root;
+    r.busy = true; r.error = null; cx.notify();
+    cx.spawn(async cx => {
+      try {
+        await renameEntry(from, to, on);
+        if (root !== this.root || on !== this.on) return;
+        this.renaming = null;
+        // Open files and open folders follow the rename.
+        for (const d of this.docs) if (d.kind === "file" && d.on === on && (d.path === from || d.path.startsWith(from + "/"))) d.path = to + d.path.slice(from.length);
+        for (const f of [...this.folders]) if (f === r.rel || f.startsWith(r.rel + "/")) { this.folders.delete(f); this.entries.delete(f); this.folders.add(rel + f.slice(r.rel.length)); }
+        this.treeSel = { rel, dir: r.dir }; this.message = `Renamed to ${name}`; this.persist();
+        this.loadFolder(parent, cx);
+        for (const f of this.folders) if (f === rel || f.startsWith(rel + "/")) this.loadFolder(f, cx);
+        this.loadWork(cx);
+      } catch (e) {
+        r.busy = false; r.error = String(e.message ?? e).slice(0, 160); this.renameInput.focus();
+      } finally { cx.notify(); }
+    });
+  }
+
+  deleteNow(target, cx) {
+    this.treeConfirm = null;
+    const abs = this.absOf(target.rel), on = this.on, root = this.root, parent = this.parentOf(target.rel);
+    if (!target.rel) return;
+    cx.spawn(async cx => {
+      try {
+        await deleteEntry(abs, on);
+        for (const d of [...this.docs]) if (d.kind === "file" && d.on === on && (d.path === abs || d.path.startsWith(abs + "/"))) this.drop(d);
+        if (root !== this.root || on !== this.on) return;
+        for (const f of [...this.folders]) if (f === target.rel || f.startsWith(target.rel + "/")) { this.folders.delete(f); this.entries.delete(f); }
+        if (this.treeSel?.rel === target.rel) this.treeSel = null;
+        this.message = `Deleted ${base(abs)}`; this.persist();
+        this.loadFolder(parent, cx); this.loadWork(cx);
+      } catch (e) {
+        notify({ title: "Delete failed", body: String(e.message ?? e), level: "error" });
+      } finally { cx.notify(); }
+    });
+  }
+
+  paste(folder, cx) {
+    const c = this.clip, on = this.on, root = this.root, dir = this.absOf(folder);
+    if (!c) return;
+    if (c.on !== on) { notify({ title: "Can't paste here", body: "Cut/copy and paste work within one machine. Drag files from your PC to upload them.", level: "warning" }); return; }
+    if ((dir + "/").startsWith(c.path + "/")) { notify({ title: "Can't paste here", body: "A folder can't go inside itself.", level: "warning" }); return; }
+    const srcParent = c.path.slice(0, c.path.lastIndexOf("/"));
+    if (c.move && srcParent === dir) { this.clip = null; return; }
+    cx.spawn(async cx => {
+      try {
+        const made = await pasteEntry(c.path, dir, c.move, on);
+        if (c.move) {
+          for (const d of this.docs) if (d.kind === "file" && d.on === on && (d.path === c.path || d.path.startsWith(c.path + "/"))) d.path = made.replace(/\\/g, "/") + d.path.slice(c.path.length);
+          this.clip = null; this.persist();
+        }
+        if (root !== this.root || on !== this.on) return;
+        this.message = `${c.move ? "Moved" : "Pasted"} ${base(made)}`;
+        if (folder && !this.folders.has(folder)) { this.folders.add(folder); this.persist(); }
+        this.loadFolder(folder, cx);
+        if (c.move && srcParent.startsWith(root)) this.loadFolder(srcParent === root ? "" : srcParent.slice(root.length + 1), cx);
+        this.loadWork(cx);
+      } catch (e) {
+        notify({ title: "Paste failed", body: String(e.message ?? e), level: "error" });
+      } finally { cx.notify(); }
+    });
+  }
+
+  ctxMenuPanel(t) {
+    const m = this.ctxMenu, items = this.ctxItems(m.target);
+    const W = 230, H = items.reduce((h, i) => h + (i === "-" ? 9 : 26), 10);
+    const left = Math.max(4, Math.min(m.x, this.sideW - W - 4)), top = Math.max(4, Math.min(m.y, (this.sideH || 9999) - H - 4));
+    return v_flex().id("ctx-menu").absolute().left(left).top(top).w(W).p(4).rounded(7).bg(t.popover ?? t.raised).border_1().border_color(t.border).shadow_lg()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
+      .children(items.map((it, n) => it === "-"
+        ? div().h(1).mx(4).my(4).bg(t.border)
+        : h_flex().id(`ctx-${n}`).h(26).px(8).items_center().rounded(5).text_size(12)
+          .text_color(it.disabled ? t.dim : it.danger ? t.ansi1 : t.foreground)
+          .when(!it.disabled, el => el.cursor_pointer().hover(s => s.bg(t.hover))
+            .on_click((_e, cx) => { this.ctxMenu = null; it.run(cx); cx.notify(); }))
+          .child(it.label)));
+  }
+
+  renameRow(entry, depth, t) {
+    const r = this.renaming;
+    const row = h_flex().id("tree-rename").h(26).flex_none().pl(6 + depth * 14).pr(6).gap(4).items_center()
+      .child(div().w(11).flex_none())
+      .child(entry.dir ? div().w(26).flex_none().flex().justify_center().child(svg("mods/code/folder.svg").size(14).text_color(t.accent)) : this.badge(entry.name))
+      .child(div().id("tree-rename-box").flex_1().min_w(0).h(22).px(6).flex().items_center().rounded(4).bg(t.background)
+        .border_1().border_color(r.error ? t.ansi1 : t.accent)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); this.renaming = null; cx.notify(); } })
+        .child(Input.new(this.renameInput).h_full().w_full().text_size(12).text_color(t.foreground)));
+    if (!r.error) return [row];
+    return [row, div().id("tree-rename-err").flex_none().ml(6 + depth * 14 + 41).mr(6).mb(2).px(6).py(2).rounded(4)
+      .text_size(11).bg(t.raised).text_color(t.ansi1).child(r.error)];
+  }
+
   // ---- sidebars ----
+  // Files/folders dragged in from the OS: copied into the folder under the pointer (over ssh too).
+  dropInto(rel, paths, cx) {
+    if (!this.root || !paths?.length) return;
+    const key = JSON.stringify(paths), now = Date.now();
+    if (this.lastDrop?.key === key && now - this.lastDrop.at < 1500) return; // row and tree both saw it
+    this.lastDrop = { key, at: now };
+    const root = this.root, on = this.on, dir = rel ? `${root}/${rel}` : root;
+    const where = rel || base(root) || root, what = paths.length === 1 ? base(paths[0]) : `${paths.length} items`;
+    notify({ title: on ? `Uploading to ${on}` : "Copying", body: `${what} → ${where}` });
+    cx.spawn(async cx => {
+      try {
+        const done = await uploadDropped(paths, dir, on);
+        notify({ title: on ? `Uploaded to ${on}` : "Copied", body: done.map(base).join(", ") + ` → ${where}`, level: "success" });
+        if (root === this.root && on === this.on) {
+          if (rel && !this.folders.has(rel)) { this.folders.add(rel); this.persist(); }
+          this.loadFolder(rel, cx);
+        }
+      } catch (e) {
+        notify({ title: "Upload failed", body: String(e.message ?? e), level: "error" });
+      } finally { cx.notify(); }
+    });
+  }
+
   download(path, on, cx) {
     const key = JSON.stringify([on, path]);
     this.downloads ??= new Set();
@@ -1406,9 +1661,19 @@ export default class Code extends View {
       const selected = entry.dir ? this.treeSel?.dir === true && this.treeSel.rel === rel
         : current?.kind === "file" && current.path === abs && current.on === this.on;
       if (rel === this.revealRel) this.revealAt = out.length;
+      if (this.renaming?.rel === rel) {
+        out.push(...this.renameRow(entry, depth, t));
+        if (entry.dir && open) this.explorerRows(rel, depth + 1, out, t);
+        continue;
+      }
+      const menuOn = this.ctxMenu?.target.rel === rel, cut = this.clip?.move && this.clip.on === this.on && this.clip.path === abs;
       out.push(h_flex().id(`tree-${rel}`).h(24).flex_none().pl(6 + depth * 14).pr(6).gap(4).items_center().rounded(5).cursor_pointer()
         .bg(selected ? t.selected : t.chrome).hover(s => s.bg(selected ? t.selected : t.hover))
         .on_click((_e, cx) => { this.treeSel = { rel, dir: entry.dir }; entry.dir ? this.toggle(rel, cx) : this.open(abs, this.on, cx, true); })
+        .on_drop((e, cx) => this.dropInto(entry.dir ? rel : prefix, e.paths, cx))
+        .on_mouse_down("right", () => { this.ctxPending = { rel, dir: entry.dir }; })
+        .when(menuOn && !selected, row => row.border_1().border_color(t.accent))
+        .when(Boolean(cut), row => row.opacity(0.55))
         .child(entry.dir ? svg(`mods/code/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim) : div().w(11).flex_none())
         .child(entry.dir ? div().w(26).flex_none().flex().justify_center().child(svg("mods/code/folder.svg").size(14).text_color(t.accent)) : this.badge(entry.name))
         .child(div().flex_1().min_w(0).truncate().text_color(selected ? t.foreground : t.muted).child(entry.name))
@@ -1427,14 +1692,33 @@ export default class Code extends View {
   }
 
   sideExplorer(t) {
-    return v_flex().flex_1().min_h(0)
+    const c = this.treeConfirm;
+    return v_flex().id("explorer").flex_1().min_h(0).relative()
+      .on_size_change((size, cx) => { const h = size.height / (settings().zoom || 1); if (Math.abs(this.sideH - h) > 4) { this.sideH = h; cx.notify(); } })
+      // Rows record what was right-clicked (ctxPending) before this sees the press; empty space = the root folder.
+      .on_mouse_down("right", (e, cx) => {
+        const target = this.ctxPending ?? { rel: "", dir: true }, z = settings().zoom || 1, p = e.local_position ?? { x: 20, y: 40 };
+        this.ctxPending = null;
+        if (!this.root) return;
+        this.ctxMenu = { target, x: p.x / z, y: p.y / z };
+        cx.notify();
+      })
       .child(this.section(t, `EXPLORER · ${this.root ? base(this.root) || this.root : ""}`, this.root ? [
         this.iconBtn(t, "new-file", "file-plus", "New file…", cx => this.startCreate("file", cx)),
         this.iconBtn(t, "new-folder", "folder-plus", "New folder…", cx => this.startCreate("folder", cx)),
         this.iconBtn(t, "tree-refresh", "refresh", "Refresh", cx => this.refreshAll(cx))] : []))
-      .child(v_flex().id("tree").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.treeScroll).px(4).pb(6).text_size(13).children(this.explorerRowsRevealed(t))
+      .when(Boolean(c), el => el.child(v_flex().mx(8).mb(6).p(10).gap(6).flex_none().rounded(8).bg(t.ansi1 + "18").border_1().border_color(t.ansi1 + "66")
+        .child(div().text_size(12).font_weight(600).child(`Delete ${c.dir ? "folder" : "file"} ${base(c.rel)}?`))
+        .child(div().text_size(11).text_color(t.muted).child(`${c.dir ? "It and everything in it will be" : "It will be"} deleted permanently${this.on ? ` on ${this.on}` : ""}. This can't be undone.`))
+        .child(h_flex().gap(6).justify_end()
+          .child(this.btn(t, "tc-cancel", "Cancel", () => { this.treeConfirm = null; }, { h: 24 }))
+          .child(h_flex().id("tc-ok").h(24).px(10).items_center().rounded(6).cursor_pointer().text_size(12).bg(t.ansi1).text_color(t.background)
+            .on_click((_e, cx) => this.deleteNow(c, cx)).child("Delete")))))
+      .child(v_flex().id("tree").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.treeScroll).px(4).pb(6).text_size(13)
+        .on_drop((e, cx) => this.dropInto("", e.paths, cx)).children(this.explorerRowsRevealed(t))
         .when(Boolean(this.treeError) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim)
-          .child(this.treeError || (this.root ? "Loading…" : "No folder")))));
+          .child(this.treeError || (this.root ? "Loading…" : "No folder")))))
+      .when(Boolean(this.ctxMenu), el => el.child(this.ctxMenuPanel(t)));
   }
 
   workDiff(f, staged) {
@@ -2084,7 +2368,7 @@ ${e?.stack ?? ""}`); }
           .on_click((_e, cx) => this.save(this.active, cx, false)).child(fdoc.dirty ? "Save" : "Saved")));
 
     return v_flex().id("code").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).track_focus(this.handle).relative()
-      .on_mouse_down("left", (_e, cx) => { if (this.qo) { this.closeQuickOpen(); cx.notify(); } if (this.branchMenu) { this.branchMenu = false; cx.notify(); } if (!this.docs[this.active]?.state) this.handle.focus(); })
+      .on_mouse_down("left", (_e, cx) => { if (this.ctxMenu) { this.ctxMenu = null; cx.notify(); } if (this.qo) { this.closeQuickOpen(); cx.notify(); } if (this.branchMenu) { this.branchMenu = false; cx.notify(); } if (!this.docs[this.active]?.state) this.handle.focus(); })
       .on_window_mouse_move((e, cx) => {
         if (!this.drag) return;
         if (e.pressed_button !== "left") { this.drag = null; this.persist(); cx.notify(); return; }
