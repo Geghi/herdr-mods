@@ -154,8 +154,10 @@ export async function aheadBehind(git, base, head) {
 
 // The unified diff of one file, as lines starting at the first hunk.
 // full: the whole file as context (one hunk), not just the changed parts.
-export async function fileDiff(git, from, to, path, full = false) {
-  const out = await git(["diff", ...(to ? [from, to] : from ? [from] : []), "--no-ext-diff", "--no-textconv", "--no-color", full ? "-U1000000" : "-U4", "--", path], 20000);
+// oldPath: the file's earlier name, so a rename shows as a change, not as a new file.
+export async function fileDiff(git, from, to, path, full = false, oldPath = null) {
+  const out = await git(["diff", ...(to ? [from, to] : from ? [from] : []), "--no-ext-diff", "--no-textconv", "--no-color", full ? "-U1000000" : "-U4",
+    ...(oldPath ? ["-M", "--", oldPath, path] : ["--", path])], 20000);
   const lines = out.replace(/\n$/, "").split("\n"), first = lines.findIndex(l => l.startsWith("@@"));
   if (first < 0) return /Binary files/.test(out) ? ["Binary file changed"] : ["No text changes"];
   return lines.slice(first);
@@ -211,6 +213,29 @@ export async function commits(git, all, limit) {
     const [sha, parents, refs, subject, author, at] = line.split(SEP);
     return { sha, parents: parents ? parents.split(" ") : [], refs: parseRefs(refs), subject, author, at: Number(at) * 1000 };
   });
+}
+
+// The commits that touched one file, newest first, following renames (VS Code's Timeline).
+// Each: { sha, parents, subject, author, at, status, path (its name in that commit), oldPath (renamed from) }.
+export async function fileHistory(git, path, limit) {
+  const out = await git(["log", "--follow", "-M", `-n${limit}`, `--format=%x1e%H${SEP}%P${SEP}%s${SEP}%an${SEP}%at`, "--name-status", "--", path], 30000);
+  const list = [];
+  let cur = path;
+  for (const rec of out.split("\x1e").slice(1)) {
+    const [head, ...rest] = rec.split("\n");
+    const [sha, parents, subject, author, at] = head.split(SEP);
+    const line = rest.find(l => /^[A-Z]\d*\t/.test(l));
+    let status = "M", p = cur, old = null;
+    if (line) {
+      const f = line.split("\t");
+      p = f[f.length - 1];
+      if (f.length > 2 && f[1] !== p) old = f[1];
+      status = f[0][0] === "A" ? "A" : f[0][0] === "D" ? "D" : "M";
+    }
+    list.push({ sha, parents: parents ? parents.split(" ") : [], subject, author, at: Number(at) * 1000, status, path: p, oldPath: old });
+    cur = old ?? p;
+  }
+  return list;
 }
 
 function parseRefs(text) {
