@@ -8,7 +8,7 @@ the space you are in, on this computer or on an ssh machine.
 
 ## What you see
 
-- **Top bar:** three views on the left: Explorer, Search, Source Control. In the middle, the
+- **Top bar:** four views on the left: Explorer, Search, Source Control, Compare. In the middle, the
   repo name and a branch pill (`⎇ branch ▸`) that opens the branch switcher. On the right, a toggle
   for the sidebar.
 - **Sidebar** (default 300 px, drag its right edge to resize, drag below 120 px to hide it, double-click
@@ -41,9 +41,10 @@ the space you are in, on this computer or on an ssh machine.
     lanes and ref badges, a This branch / All branches switch, Fetch, ↓ Pull, ↑ Push and Refresh in its
     header. Clicking a commit expands its changed files under it; clicking a file opens that commit's
     diff. Right-click a commit to copy its id. It reloads by itself when a branch tip or HEAD moves.
-    At the bottom, **COMPARE** (collapsed by default): base (defaults to main/master) and target
-    (defaults to the current branch) pickers, swap, "Include uncommitted changes", and the files
-    changed since the merge base with ahead/behind counts.
+  - **Compare:** base (defaults to the project's default branch, `origin/HEAD`, else main/master) and
+    target (defaults to the current branch) pickers, swap, "Include uncommitted changes" (new files
+    too), and the files changed since the merge base, as a tree or a list, with ahead/behind counts.
+    Clicking a file opens its diff.
 - **Main area:** document tabs (files and diffs) with an unsaved dot. Files open in a
   code editor with syntax colors picked from the file name. Diffs show the file's path in their header: clicking it, or the "Open file" button next to it
   (left of the switches, so it's never cut off), opens the file as it is now in an editor tab
@@ -83,7 +84,7 @@ the space you are in, on this computer or on an ssh machine.
 - Open files that were not edited reload after a branch switch or a pull.
 - Sidebar width, view, tree/list mode and open files are kept per space.
 - `tab.new` props: `open` (a path or a list of paths, relative to the space folder) opens files, and
-  `view` (`explorer`, `search`, `changes`; `compare` and `graph` open Source Control with that section) picks the starting view.
+  `view` (`explorer`, `search`, `changes`; `graph` opens Source Control with that section) picks the starting view.
 - Search runs `git grep -n --column -I --untracked` in the space folder, on the space's machine;
   regex mode is `-P`, falling back to `-E`. Outside a git repo it doesn't run and says why:
   `git grep --no-index` walks the whole tree whatever `--max-depth` says (a home folder took

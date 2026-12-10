@@ -1,4 +1,4 @@
-// A VS Code-style workbench tab: Explorer + editor, Source Control (changes, graph, compare), Search.
+// A VS Code-style workbench tab: Explorer + editor, Source Control (changes, graph), Compare, Search.
 // Works on this machine and on ssh machines (reads with readTextFile {on}, git and saves through exec there).
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle } from "gpui-base";
@@ -254,6 +254,7 @@ const VIEWS = [
   { id: "explorer", label: "Explorer", icon: "files" },
   { id: "search", label: "Search", icon: "search" },
   { id: "changes", label: "Source Control", icon: "git-branch" },
+  { id: "compare", label: "Compare", icon: "git-compare" },
 ];
 const STATUS = { A: "Added", M: "Modified", D: "Deleted", U: "Conflict" };
 const shortSha = s => (s || "").slice(0, 7);
@@ -272,9 +273,9 @@ export default class Code extends View {
     this.work = { staged: [], unstaged: [], loading: false, error: null, hasHead: true, at: 0 };
     this.changesTree = true; this.sideW = 300; this.hover = null; this.rowMenu = null; this.confirm = null;
     this.cmp = { base: null, head: null, live: true, files: [], loading: false, error: null, info: null, from: null, to: null };
-    // Source Control sidebar: the Graph and Compare sections under Changes. open: expanded commits, sha -> { files, error }.
+    // Source Control sidebar: the Graph section under Changes. open: expanded commits, sha -> { files, error }.
     this.graph = { all: false, limit: 200, commits: [], layout: null, loading: false, error: null, open: new Map(), key: null, rev: 0, ticket: 0 };
-    this.graphOpen = true; this.cmpOpen = false; this.graphH = null;
+    this.graphOpen = true; this.graphH = null;
     this.picker = null;
     // Timeline (Explorer, VS Code style): commits that touched the shown file. rev bumps force a reload.
     this.tl = { open: true, key: null, rel: null, list: [], loading: false, error: null, limit: 100, rev: 0, ticket: 0 }; this.tlDoc = null;
@@ -376,7 +377,6 @@ export default class Code extends View {
         if (saved.timeline === false) this.tl.open = false;
         if (saved.tlH) this.tlH = saved.tlH;
         if (saved.graph === false) this.graphOpen = false;
-        if (saved.compare) this.cmpOpen = true;
         if (saved.graphH) this.graphH = saved.graphH;
         if (saved.find) {
           for (const k of ["matchCase", "word", "regex", "ignore", "details", "tree"]) if (typeof saved.find[k] === "boolean") this.grep[k] = saved.find[k];
@@ -411,7 +411,7 @@ export default class Code extends View {
       const cur = this.docs[this.active];
       localStorage.setItem(`session:${this.space}`, JSON.stringify({ root: this.root, on: this.on, folders: [...this.folders],
         docs: files.map(d => ({ path: d.path, on: d.on })), active: cur?.kind === "file" ? files.indexOf(cur) : -1,
-        view: this.view, split: this.split, fullFile: this.fullFile, sideW: this.sideW, changesTree: this.changesTree, timeline: this.tl.open, tlH: this.tlH, graph: this.graphOpen, compare: this.cmpOpen, graphH: this.graphH,
+        view: this.view, split: this.split, fullFile: this.fullFile, sideW: this.sideW, changesTree: this.changesTree, timeline: this.tl.open, tlH: this.tlH, graph: this.graphOpen, graphH: this.graphH,
         find: { matchCase: this.grep.matchCase, word: this.grep.word, regex: this.grep.regex, ignore: this.grep.ignore, details: this.grep.details, tree: this.grep.tree,
           include: this.findInclude.value(), exclude: this.findExclude.value() } }));
     } catch {}
@@ -420,14 +420,13 @@ export default class Code extends View {
   setView(id, cx) {
     this.view = id; this.sidebar = true; this.picker = null;
     if (id === "changes") this.loadWork(cx);
+    if (id === "compare") this.loadRepo(cx);
     this.persist();
   }
 
-  // "graph" and "compare" were views of their own once; both are sections of Source Control now.
+  // "graph" is a section of Source Control, not a view of its own.
   useView(id) {
-    if (id === "compare") this.cmpOpen = true;
-    if (id === "graph") this.graphOpen = true;
-    if (id === "compare" || id === "graph") id = "changes";
+    if (id === "graph") { this.graphOpen = true; id = "changes"; }
     if (VIEWS.some(v => v.id === id)) this.view = id;
   }
 
@@ -445,6 +444,8 @@ export default class Code extends View {
         const b = await branches(gitIn(root, on));
         if (this.root !== cwd || this.on !== on) return;
         const same = this.repo?.root === root && this.repo?.on === on;
+        // A compare side that was the current branch follows a checkout.
+        if (same && this.cmp.head === this.repo.current) this.cmp.head = b.current;
         this.repo = { root, on, ...b };
         this.tl.rev++;
         if (!same) {
@@ -453,7 +454,7 @@ export default class Code extends View {
         }
         this.graph.rev++;
         this.loadWork(cx);
-        if (this.view === "changes" && this.cmpOpen) this.loadCompare(cx);
+        if (this.view === "compare") this.loadCompare(cx);
       } catch { if (this.root === cwd && this.on === on) this.repo = null; }
       cx.notify();
     });
@@ -624,7 +625,10 @@ export default class Code extends View {
       try {
         const from = await mergeBase(git, base, head === "HEAD" ? "HEAD" : head);
         const to = live ? null : head;
-        const [files, ab] = await Promise.all([changedFiles(git, from, to), aheadBehind(git, base, head).catch(() => null)]);
+        const [tracked, ab, work] = await Promise.all([changedFiles(git, from, to), aheadBehind(git, base, head).catch(() => null),
+          live ? workingChanges(git) : null]);
+        // git diff leaves out untracked files.
+        const files = [...tracked, ...(work?.unstaged.filter(f => f.untracked) ?? [])];
         if (this.cmp.ticket !== ticket || this.repo !== repo) return;
         Object.assign(this.cmp, { files, from, to, info: ab, error: null });
       } catch (e) { if (this.cmp.ticket === ticket) { this.cmp.error = String(e.message ?? e); this.cmp.files = []; } }
@@ -639,8 +643,9 @@ export default class Code extends View {
   // Loads what the open Source Control sections need, once per change.
   ensureSource(cx) {
     const g = this.graph, c = this.cmp, repo = this.repo;
-    if (!repo || !this.sidebar || this.view !== "changes") return;
-    if (this.cmpOpen && !c.from && !c.loading && !c.error && c.base) this.loadCompare(cx);
+    if (!repo || !this.sidebar) return;
+    if (this.view === "compare" && !c.from && !c.loading && !c.error && c.base) this.loadCompare(cx);
+    if (this.view !== "changes") return;
     if (!this.graphOpen) return;
     const key = `${repo.on}|${repo.root}|${g.all}|${g.limit}|${g.rev}|${this.work.tips ?? ""}`;
     if (key !== g.key) { g.key = key; this.loadGraph(cx); }
@@ -1984,7 +1989,7 @@ export default class Code extends View {
   sideSource(t) {
     return v_flex().flex_1().min_h(0)
       .child(this.sideChanges(t))
-      .when(Boolean(this.repo), el => el.child(this.graphPanel(t)).child(this.comparePanel(t)));
+      .when(Boolean(this.repo), el => el.child(this.graphPanel(t)));
   }
 
   // The collapsible header of a Source Control section.
@@ -2084,14 +2089,13 @@ export default class Code extends View {
       .child(Scrollbar.vertical("graph-list").viewport_from_layout().absolute().inset_0());
   }
 
-  comparePanel(t) {
+  sideCompare(t) {
     const c = this.cmp, s = this.sumStats(c.files), live = c.live && c.head === this.repo?.current;
-    const open = this.cmpOpen;
-    const head = this.panelHead(t, "cmp-head", "COMPARE", open, () => { this.cmpOpen = !open; c.error = null; }, open ? [
-      this.iconBtn(t, "cmp-swap", "swap", "Swap base and compare", cx => { [c.base, c.head] = [c.head, c.base]; this.loadCompare(cx); }),
-      this.iconBtn(t, "cmp-reset", "refresh", "Reset to the default base and the current branch", cx => { c.base = this.repo.base; c.head = this.repo.current; this.loadCompare(cx); })] : []);
-    if (!open) return head;
-    const height = Math.round(Math.max(120, ((this.height ?? 800) - 64) * 0.4));
+    if (!this.repo) return div().p(10).text_size(12).text_color(t.dim).child("Not a git repository");
+    const head = h_flex().h(32).flex_none().px(10).gap(5).items_center()
+      .child(div().flex_1().text_size(11).font_weight(700).text_color(t.muted).child("COMPARE BRANCHES"))
+      .child(this.iconBtn(t, "cmp-swap", "swap", "Swap base and compare", cx => { [c.base, c.head] = [c.head, c.base]; this.loadCompare(cx); }))
+      .child(this.iconBtn(t, "cmp-reset", "refresh", "Reset to the default base and the current branch", cx => { c.base = this.repo.base; c.head = this.repo.current; this.loadCompare(cx); }));
     const body = v_flex().id("cmp-body").flex_1().min_h(0).overflow_y_scrollbar()
       .child(v_flex().flex_none().gap(8).pb(8)
         .child(this.refButton(t, "base", "BASE")).when(this.picker === "base", el => el.child(this.refPicker(t, "base")))
@@ -2107,12 +2111,12 @@ export default class Code extends View {
           .when(Boolean(c.info), el => el.child(div().text_color(t.muted).child(`↑${c.info.ahead} ↓${c.info.behind}`)))
           .when(c.loading, el => el.child(div().text_color(t.dim).child("loading…")))))
       .child(v_flex().id("cmp-tree").flex_none().px(4).pb(6).text_size(13)
-        .children(c.from ? this.changeTree(t, "c", c.files, f => ({ from: c.from, to: c.to, path: f.path, status: f.status }), {
-          actions: f => f.status !== "D" && this.repo ? [this.iconBtn(t, `c-open-${f.path}`, "file", "Open file",
+        .children(c.from ? this.changeTree(t, "c", c.files, f => ({ from: c.from, to: c.to, path: f.path, status: f.status, untracked: f.untracked }), {
+          actions: f => f.status !== "D" ? [this.iconBtn(t, `c-open-${f.path}`, "file", "Open file",
             cx => this.open(`${this.repo.root}/${f.path}`, this.repo.on, cx, true))] : [] }) : [])
         .when(!c.files.length && !c.loading, el => el.child(div().p(10).text_size(12).text_color(c.error ? t.ansi1 : t.dim)
           .child(c.error || (live ? "No differences (including uncommitted changes)" : "No differences")))));
-    return v_flex().flex_none().h(height).min_h(0).child(head).child(body);
+    return v_flex().flex_1().min_h(0).child(head).child(body);
   }
 
   // ---- diff find / line selection ----
@@ -2456,7 +2460,7 @@ ${e?.stack ?? ""}`); }
 
     // ---- sidebar ----
     const side = !this.sidebar ? null : v_flex().w(Math.min(this.sideW, Math.max(180, (this.width ?? 1400) - 360))).h_full().flex_none().min_h(0).bg(t.chrome).border_r(1).border_color(t.border)
-      .child(this.view === "explorer" ? this.sideExplorer(t) : this.view === "search" ? this.sideSearch(t) : this.sideSource(t));
+      .child(this.view === "explorer" ? this.sideExplorer(t) : this.view === "search" ? this.sideSearch(t) : this.view === "compare" ? this.sideCompare(t) : this.sideSource(t));
 
     // ---- tabs ----
     const tabs = h_flex().id("code-tabs").h(36).w_full().flex_none().overflow_x_scroll().bg(t.chrome).border_b(1).border_color(t.border)
@@ -2481,7 +2485,7 @@ ${e?.stack ?? ""}`); }
     let body;
     if (!doc) body = v_flex().flex_1().items_center().justify_center().gap(8).text_color(t.dim)
       .child(div().text_size(16).text_color(t.muted).child("Nothing open"))
-      .child(div().text_size(12).child("Explorer: open files and their Timeline · Source Control: changes, commit graph, branch compare"))
+      .child(div().text_size(12).child("Explorer: open files and their Timeline · Source Control: changes, commit graph · Compare: two branches"))
       .child(div().text_size(12).child("Ctrl+S save · Ctrl+W close · Ctrl+B sidebar · double-click a diff to keep its tab"));
     else if (doc.kind === "diff") body = this.diffView(t, doc);
     else body = this.fileView(t, doc, this.active);

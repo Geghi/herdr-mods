@@ -33,7 +33,9 @@ export async function branches(git) {
   }
   if (!current) current = "HEAD";
   const names = new Set(list.map(b => b.name));
-  const base = ["main", "master", "origin/main", "origin/master", "develop", "origin/develop"].find(n => names.has(n)) ?? list[0]?.name ?? "HEAD";
+  // The project's default branch is where origin/HEAD points; a clone without it falls back to the usual names.
+  const originHead = (await git(["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]).catch(() => "")).trim();
+  const base = [originHead, "main", "master", "origin/main", "origin/master", "develop", "origin/develop"].find(n => names.has(n)) ?? list[0]?.name ?? "HEAD";
   return { list, current, base };
 }
 
