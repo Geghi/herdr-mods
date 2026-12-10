@@ -1,4 +1,4 @@
-// A VS Code-style workbench tab: Explorer + editor, Changes, Compare (branch vs base), Git Graph.
+// A VS Code-style workbench tab: Explorer + editor, Source Control (changes, graph, compare), Search.
 // Works on this machine and on ssh machines (reads with readTextFile {on}, git and saves through exec there).
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle } from "gpui-base";
@@ -253,9 +253,7 @@ async function saveRemote(path, text, on) {
 const VIEWS = [
   { id: "explorer", label: "Explorer", icon: "files" },
   { id: "search", label: "Search", icon: "search" },
-  { id: "changes", label: "Changes", icon: "git-branch" },
-  { id: "compare", label: "Compare", icon: "git-compare" },
-  { id: "graph", label: "History", icon: "git-graph" },
+  { id: "changes", label: "Source Control", icon: "git-branch" },
 ];
 const STATUS = { A: "Added", M: "Modified", D: "Deleted", U: "Conflict" };
 const shortSha = s => (s || "").slice(0, 7);
@@ -274,11 +272,13 @@ export default class Code extends View {
     this.work = { staged: [], unstaged: [], loading: false, error: null, hasHead: true, at: 0 };
     this.changesTree = true; this.sideW = 300; this.hover = null; this.rowMenu = null; this.confirm = null;
     this.cmp = { base: null, head: null, live: true, files: [], loading: false, error: null, info: null, from: null, to: null };
-    this.graph = { all: false, limit: 400, commits: [], layout: null, loading: false, error: null, selected: null, detail: null };
+    // Source Control sidebar: the Graph and Compare sections under Changes. open: expanded commits, sha -> { files, error }.
+    this.graph = { all: false, limit: 200, commits: [], layout: null, loading: false, error: null, open: new Map(), key: null, rev: 0, ticket: 0 };
+    this.graphOpen = true; this.cmpOpen = false; this.graphH = null;
     this.picker = null;
     // Timeline (Explorer, VS Code style): commits that touched the shown file. rev bumps force a reload.
     this.tl = { open: true, key: null, rel: null, list: [], loading: false, error: null, limit: 100, rev: 0, ticket: 0 }; this.tlDoc = null;
-    this.tlH = null; this.histH = 220; this.vdrag = null;   // timeline / history list heights (null: 40% of the sidebar); vdrag: a divider being dragged
+    this.tlH = null; this.vdrag = null;   // timeline / graph heights (null: a share of the sidebar); vdrag: a divider being dragged
     this.commitMsg = InputState.new({ placeholder: "Commit message (commits all changes)" });
     this.commitMsg.on("submit", (_e, cx) => this.commitAll(cx));
     this.treeScroll = ScrollHandle.new(); this.revealRel = null; this.revealedDoc = null;
@@ -311,7 +311,6 @@ export default class Code extends View {
     this.pickerFilter.on("change", (_e, cx) => cx.notify());
     this.graphScroll = VirtualListScrollHandle.new();
     this.diffScroll = VirtualListScrollHandle.new();
-    this.histScroll = ScrollHandle.new();
     this.sel = null;                                    // diff line selection { id, a, b, side, drag }
     this.find = { open: false, query: "", at: 0, hits: [], rows: null, q: null, focused: false };
     this.findInput = InputState.new({ placeholder: "Find in diff" });
@@ -331,7 +330,7 @@ export default class Code extends View {
     // tab.new props: open (a path or a list, relative to the space folder) and view.
     const p = props() ?? {};
     for (const f of [].concat(p.open ?? [])) this.open(/^([\\/]|[A-Za-z]:)/.test(f) ? f : `${this.root}/${f}`, this.on, cx, false);
-    if (VIEWS.some(v => v.id === p.view)) this.view = p.view;
+    this.useView(p.view);
     this.loadTree(cx);
     this.loadRepo(cx);
     if (typeof p.find === "string" && p.find) { this.view = "search"; this.findQuery.set_value(p.find); this.runSearch(cx); }
@@ -369,14 +368,16 @@ export default class Code extends View {
         if (saved.root === this.root) this.folders = new Set(saved.folders ?? []);
         for (const d of saved.docs ?? []) this.open(d.path, d.on ?? null, cx, false);
         if (saved.active >= 0) this.active = Math.min(saved.active, this.docs.length - 1);
-        if (VIEWS.some(v => v.id === saved.view)) this.view = saved.view;
+        this.useView(saved.view);
         this.split = Boolean(saved.split);
         this.fullFile = Boolean(saved.fullFile);
         if (saved.sideW) this.sideW = saved.sideW;
         if (saved.changesTree === false) this.changesTree = false;
         if (saved.timeline === false) this.tl.open = false;
         if (saved.tlH) this.tlH = saved.tlH;
-        if (saved.histH) this.histH = saved.histH;
+        if (saved.graph === false) this.graphOpen = false;
+        if (saved.compare) this.cmpOpen = true;
+        if (saved.graphH) this.graphH = saved.graphH;
         if (saved.find) {
           for (const k of ["matchCase", "word", "regex", "ignore", "details", "tree"]) if (typeof saved.find[k] === "boolean") this.grep[k] = saved.find[k];
           if (saved.find.include) this.findInclude.set_value(saved.find.include);
@@ -410,7 +411,7 @@ export default class Code extends View {
       const cur = this.docs[this.active];
       localStorage.setItem(`session:${this.space}`, JSON.stringify({ root: this.root, on: this.on, folders: [...this.folders],
         docs: files.map(d => ({ path: d.path, on: d.on })), active: cur?.kind === "file" ? files.indexOf(cur) : -1,
-        view: this.view, split: this.split, fullFile: this.fullFile, sideW: this.sideW, changesTree: this.changesTree, timeline: this.tl.open, tlH: this.tlH, histH: this.histH,
+        view: this.view, split: this.split, fullFile: this.fullFile, sideW: this.sideW, changesTree: this.changesTree, timeline: this.tl.open, tlH: this.tlH, graph: this.graphOpen, compare: this.cmpOpen, graphH: this.graphH,
         find: { matchCase: this.grep.matchCase, word: this.grep.word, regex: this.grep.regex, ignore: this.grep.ignore, details: this.grep.details, tree: this.grep.tree,
           include: this.findInclude.value(), exclude: this.findExclude.value() } }));
     } catch {}
@@ -419,9 +420,15 @@ export default class Code extends View {
   setView(id, cx) {
     this.view = id; this.sidebar = true; this.picker = null;
     if (id === "changes") this.loadWork(cx);
-    if (id === "compare" && this.repo && !this.cmp.files.length) this.loadCompare(cx);
-    if (id === "graph") { if (!this.docs.some(d => d.kind === "graph")) this.graph.all = false; this.openGraph(cx); }
     this.persist();
+  }
+
+  // "graph" and "compare" were views of their own once; both are sections of Source Control now.
+  useView(id) {
+    if (id === "compare") this.cmpOpen = true;
+    if (id === "graph") this.graphOpen = true;
+    if (id === "compare" || id === "graph") id = "changes";
+    if (VIEWS.some(v => v.id === id)) this.view = id;
   }
 
   // ---- repository ----
@@ -442,11 +449,11 @@ export default class Code extends View {
         this.tl.rev++;
         if (!same) {
           this.cmp = { ...this.cmp, base: b.base, head: b.current, files: [], info: null, error: null };
-          this.graph = { ...this.graph, commits: [], layout: null, selected: null, detail: null };
+          this.resetGraph();
         }
+        this.graph.rev++;
         this.loadWork(cx);
-        if (this.view === "compare") this.loadCompare(cx);
-        if (this.docs.some(d => d.kind === "graph")) this.loadGraph(cx);
+        if (this.view === "changes" && this.cmpOpen) this.loadCompare(cx);
       } catch { if (this.root === cwd && this.on === on) this.repo = null; }
       cx.notify();
     });
@@ -460,9 +467,10 @@ export default class Code extends View {
     cx.spawn(async cx => {
       try {
         const git = gitIn(repo.root, repo.on);
-        const [r, sync] = await Promise.all([workingChanges(git), syncState(git).catch(() => null)]);
+        const [r, sync, tips] = await Promise.all([workingChanges(git), syncState(git).catch(() => null),
+          git(["rev-parse", "HEAD", "--branches", "--remotes", "--tags"]).catch(() => "")]);
         if (this.repo !== repo) return;
-        this.work = { ...this.work, ...r, sync, error: null };
+        this.work = { ...this.work, ...r, sync, tips, error: null };
       } catch (e) {
         if (this.repo === repo) this.work.error = String(e.message ?? e);
       } finally {
@@ -624,47 +632,46 @@ export default class Code extends View {
     });
   }
 
-  openGraph(cx) {
-    let i = this.docs.findIndex(d => d.kind === "graph");
-    if (i < 0) { this.docs.push({ kind: "graph" }); i = this.docs.length - 1; }
-    this.active = i;
-    if (!this.graph.commits.length) this.loadGraph(cx);
+  resetGraph() {
+    Object.assign(this.graph, { commits: [], layout: null, error: null, key: null, open: new Map() });
+  }
+
+  // Loads what the open Source Control sections need, once per change.
+  ensureSource(cx) {
+    const g = this.graph, c = this.cmp, repo = this.repo;
+    if (!repo || !this.sidebar || this.view !== "changes") return;
+    if (this.cmpOpen && !c.from && !c.loading && !c.error && c.base) this.loadCompare(cx);
+    if (!this.graphOpen) return;
+    const key = `${repo.on}|${repo.root}|${g.all}|${g.limit}|${g.rev}|${this.work.tips ?? ""}`;
+    if (key !== g.key) { g.key = key; this.loadGraph(cx); }
   }
 
   loadGraph(cx) {
-    if (!this.repo) return;
-    const repo = this.repo, g = this.graph;
+    const repo = this.repo, g = this.graph, ticket = ++g.ticket;
     g.loading = true; g.error = null;
     cx.spawn(async cx => {
       try {
         const list = await commits(gitIn(repo.root, repo.on), g.all, g.limit);
-        if (this.repo !== repo) return;
+        if (g.ticket !== ticket || this.repo?.root !== repo.root) return;
         g.commits = list; g.layout = layoutGraph(list);
-      } catch (e) { g.error = String(e.message ?? e); }
-      finally { g.loading = false; cx.notify(); }
+      } catch (e) { if (g.ticket === ticket) g.error = String(e.message ?? e).split("\n")[0].slice(0, 200); }
+      finally { if (g.ticket === ticket) { g.loading = false; cx.notify(); } }
     });
     cx.notify();
   }
 
-  selectCommit(c, cx) {
+  // Expands or folds a commit's changed files under it.
+  toggleCommit(c, cx) {
     const g = this.graph;
-    g.selected = c.sha; g.detail = { commit: c, files: null, error: null };
-    const repo = this.repo, from = c.parents[0] ?? EMPTY_TREE;
+    if (g.open.delete(c.sha)) return cx.notify();
+    const entry = { files: null, error: null }, repo = this.repo;
+    g.open.set(c.sha, entry);
     cx.spawn(async cx => {
-      try {
-        const files = await changedFiles(gitIn(repo.root, repo.on), from, c.sha);
-        if (g.selected === c.sha) g.detail.files = files;
-      } catch (e) { if (g.selected === c.sha) g.detail.error = String(e.message ?? e); }
+      try { entry.files = await changedFiles(gitIn(repo.root, repo.on), c.parents[0] ?? EMPTY_TREE, c.sha); }
+      catch (e) { entry.error = String(e.message ?? e).split("\n")[0].slice(0, 200); }
       finally { cx.notify(); }
     });
     cx.notify();
-  }
-
-  jumpTo(name, cx) {
-    const g = this.graph, b = this.repo?.list.find(x => x.name === name);
-    const i = g.commits.findIndex(c => b && c.sha.startsWith(b.sha));
-    this.openGraph(cx);
-    if (i >= 0) { this.selectCommit(g.commits[i], cx); this.graphScroll.scroll_to_item(i, "center"); }
   }
 
   // ---- diffs ----
@@ -713,7 +720,7 @@ export default class Code extends View {
   setFullFile(full, cx) {
     if (this.fullFile === full) return;
     this.fullFile = full; this.persist();
-    for (const d of this.docs) { if (d.kind === "diff") this.loadDiff(d, cx); else if (d.kind === "history" && d.diff) this.loadDiff(d.diff, cx); }
+    for (const d of this.docs) if (d.kind === "diff") this.loadDiff(d, cx);
   }
 
   // ---- branches ----
@@ -744,7 +751,7 @@ export default class Code extends View {
         for (const [i, d] of this.docs.entries()) if (d.kind === "file" && !d.dirty && d.state) this.reload(i, cx);
         this.docs = this.docs.filter(d => d.kind !== "diff");
         this.active = Math.min(this.active, this.docs.length - 1);
-        this.graph.commits = []; this.graph.layout = null; this.graph.selected = null; this.graph.detail = null;
+        this.resetGraph();
         this.cmp.files = []; this.cmp.from = null;
       } catch (e) {
         const msg = String(e.message ?? e);
@@ -756,7 +763,6 @@ export default class Code extends View {
       } finally {
         this.switching = false;
         this.loadRepo(cx); this.loadTree(cx);
-        if (this.docs.some(d => d.kind === "graph")) this.loadGraph(cx);
         cx.notify();
       }
     });
@@ -935,7 +941,7 @@ export default class Code extends View {
     const root = this.spaceFolder(), on = sp?.machine ?? null;
     if (root !== this.root || on !== this.on) this.setRoot(root, on, cx);
     else { this.loadTree(cx); this.loadRepo(cx); }
-    if (this.view === "graph" || this.docs.some(d => d.kind === "graph")) this.loadGraph(cx);
+    this.graph.rev++;
   }
 
   // ---- documents ----
@@ -1746,103 +1752,6 @@ export default class Code extends View {
     return within ? p.slice(r.length + 1) : null;
   }
 
-  // ---- file history tab: the file's commits on top, the picked one's diff below ----
-  openHistory(rel, pick, cx) {
-    const repo = this.repo;
-    if (!repo || !rel) return;
-    let i = this.docs.findIndex(d => d.kind === "history" && d.rel === rel && d.repo.root === repo.root && d.repo.on === repo.on);
-    if (i < 0) {
-      const seed = this.tl.rel === rel ? this.tl.list.slice() : [];
-      this.docs.push({ kind: "history", rel, repo, list: seed, loading: false, error: null, limit: 100, pick: null, diff: null, ticket: 0 });
-      i = this.docs.length - 1;
-      this.loadHistory(this.docs[i], cx);
-    }
-    this.active = i;
-    const h = this.docs[i];
-    if (pick) this.pickHistory(h, pick, cx);
-    else if (!h.diff) { const first = this.historyEntries(h)[0]; if (first) this.pickHistory(h, first.id, cx); }
-    cx.notify();
-  }
-
-  loadHistory(h, cx) {
-    h.loading = true; h.error = null;
-    const ticket = ++h.ticket;
-    cx.spawn(async cx => {
-      try {
-        const list = await fileHistory(gitIn(h.repo.root, h.repo.on), h.rel, h.limit);
-        if (h.ticket !== ticket) return;
-        h.list = list;
-        const entries = this.historyEntries(h);
-        const want = h.wanted && entries.some(e => e.id === h.wanted) ? h.wanted : !h.diff ? entries[0]?.id : null;
-        if (want) this.pickHistory(h, want, cx);
-      } catch (e) { if (h.ticket === ticket) h.error = String(e.message ?? e).split("\n")[0].slice(0, 200); }
-      finally { if (h.ticket === ticket) { h.loading = false; cx.notify(); } }
-    });
-    cx.notify();
-  }
-
-  // Uncommitted changes first (if any), then the commits: { id, spec (for the diff), title, status, commit?, work? }.
-  historyEntries(h) {
-    const out = [], w = this.work;
-    if (this.repo && this.repo.root === h.repo.root && this.repo.on === h.repo.on) {
-      const change = w.unstaged.find(f => f.path === h.rel) ?? w.staged.find(f => f.path === h.rel);
-      if (change) out.push({ id: "work", work: true, spec: this.workDiff(change, !w.unstaged.includes(change)),
-        title: change.untracked ? "Untracked file (not committed yet)" : "Uncommitted changes", status: change.untracked ? "A" : change.status });
-    }
-    for (const c of h.list) out.push({ id: c.sha, commit: c, status: c.status, title: c.subject || "(no message)",
-      spec: { from: c.parents[0] ?? EMPTY_TREE, to: c.sha, path: c.path, oldPath: c.oldPath, status: c.status } });
-    return out;
-  }
-
-  pickHistory(h, id, cx) {
-    const e = this.historyEntries(h).find(x => x.id === id);
-    if (!e) { h.wanted = id; return; }   // not loaded yet: loadHistory picks it
-    h.wanted = null; h.pick = id;
-    const s = e.spec;
-    h.diff = { kind: "diff", key: `h|${s.from}|${s.to}|${s.path}`, from: s.from, to: s.to, path: s.path, status: s.status, untracked: s.untracked,
-      oldPath: s.oldPath ?? null, rows: [], split: [], loading: true, error: null, add: 0, del: 0, repo: h.repo };
-    this.sel = null;
-    this.diffScroll.scroll_to_item(0, "top");
-    this.loadDiff(h.diff, cx);
-    cx.notify();
-  }
-
-  historyView(t, h) {
-    const entries = this.historyEntries(h);
-    const row = e => {
-      const sel = h.pick === e.id, c = e.commit;
-      return h_flex().id(`h-${e.id}`).h(26).flex_none().px(12).gap(10).items_center().cursor_pointer()
-        .bg(sel ? t.selected : t.background).hover(s => s.bg(sel ? t.selected : t.hover))
-        .when(Boolean(c), el => el.tooltip(`${c.subject}\n${c.author} · ${new Date(c.at).toLocaleString()} · ${c.sha}${c.oldPath ? `\nrenamed from ${c.oldPath}` : ""}`))
-        .on_click((_e, cx) => { this.pickHistory(h, e.id, cx); this.handle.focus(); })
-        .child(e.work ? div().w(9).h(9).flex_none().rounded(5).bg(this.statusColor(t, e.status))
-          : div().w(9).h(9).flex_none().rounded(5).border_2().border_color(this.statusColor(t, e.status)))
-        .child(div().flex_1().min_w(0).truncate().text_color(e.work ? t.ansi3 : t.foreground).child(e.title))
-        .when(Boolean(c?.oldPath), el => el.child(div().flex_none().text_size(10).px(5).rounded(4).bg(t.raised).text_color(t.muted).child("renamed")))
-        .child(div().w(130).flex_none().truncate().text_size(12).text_color(t.muted).child(c?.author ?? ""))
-        .child(div().w(40).flex_none().text_right().text_size(12).text_color(t.dim).child(c ? relTime(c.at) : ""))
-        .child(div().w(62).flex_none().text_right().font_family(mono()).text_size(11).text_color(t.dim).child(c ? shortSha(c.sha) : ""));
-    };
-    return v_flex().flex_1().min_h(0)
-      .child(h_flex().h(38).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border).bg(t.surface)
-        .child(svg("mods/code/git-graph.svg").size(15).flex_none().text_color(t.accent))
-        .child(div().flex_none().font_weight(600).child(`File history · ${base(h.rel)}`))
-        .child(div().min_w(0).flex_shrink(1).truncate().text_size(11).text_color(t.dim).child(h.rel))
-        .child(div().flex_none().text_size(11).text_color(t.dim).child(h.loading ? "loading…" : `${h.list.length} commit${h.list.length === 1 ? "" : "s"}`))
-        .child(div().flex_1())
-        .when(h.list.length >= h.limit, el => el.child(this.btn(t, "h-more", "Load more", cx => { h.limit += 100; this.loadHistory(h, cx); }, { h: 24 })))
-        .child(this.btn(t, "h-open", "Open file", cx => this.open(`${h.repo.root}/${h.rel}`, h.repo.on, cx, true), { icon: "file", h: 24, px: 8 }))
-        .child(this.btn(t, "h-ref", null, cx => this.loadHistory(h, cx), { icon: "refresh", h: 24, px: 7 }).tooltip("Refresh")))
-      .child(v_flex().id("h-list").h(Math.max(60, this.histH)).flex_none().overflow_y_scrollbar().track_scroll(this.histScroll)
-        .border_b(1).border_color(t.border).text_size(13)
-        .children(entries.map(row))
-        .when(!entries.length, el => el.child(div().p(12).text_size(12).text_color(h.error ? t.ansi1 : t.dim)
-          .child(h.error || (h.loading ? "Loading history…" : "No commits for this file")))))
-      .child(this.vDivider(t, "h-resize", "hist", Math.max(60, this.histH)))
-      .child(h.diff ? this.diffView(t, h.diff)
-        : div().flex_1().p(16).text_size(12).text_color(t.dim).child("Pick a commit above to see what it changed in this file · ↑ ↓ move between commits"));
-  }
-
   ensureTimeline(cx) {
     const tl = this.tl;
     if (!tl.open || !this.sidebar || this.view !== "explorer") return;
@@ -1871,7 +1780,7 @@ export default class Code extends View {
       .child(div().absolute().left(0).right(0).top(3).h(on ? 2 : 1).bg(on ? t.accent : t.border))
       .hover(s => s.bg(t.accent + "55"))
       .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.vdrag = { kind, y: e.position.y, h: height }; cx.notify(); })
-      .on_click((e, cx) => { if (e.click_count >= 2) { if (kind === "tl") this.tlH = null; else this.histH = 220; this.persist(); cx.notify(); } });
+      .on_click((e, cx) => { if (e.click_count >= 2) { if (kind === "tl") this.tlH = null; else this.graphH = null; this.persist(); cx.notify(); } });
   }
 
   timelinePanel(t) {
@@ -1886,13 +1795,13 @@ export default class Code extends View {
       .when(tl.open && Boolean(target), el => el.child(this.iconBtn(t, "tl-refresh", "refresh", "Refresh", () => { tl.rev++; })));
     if (!tl.open) return head;
     const note = text => div().p(10).text_size(12).text_color(t.dim).child(text);
-    const sel = id => cur?.kind === "history" && cur.rel === target?.rel && cur.pick === id;
-    const item = ({ id, key, dot, title, right, tip, open, tools }) => {
+    const sel = spec => cur?.kind === "diff" && cur.key === `${spec.from}|${spec.to}|${spec.path}`;
+    const item = ({ id, spec, dot, title, right, tip, tools }) => {
       const hovered = this.hover === id;
       return h_flex().id(id).h(26).flex_none().pl(10).pr(6).gap(8).items_center().rounded(5).cursor_pointer()
-        .bg(sel(key) ? t.selected : t.chrome).hover(s => s.bg(sel(key) ? t.selected : t.hover))
+        .bg(sel(spec) ? t.selected : t.chrome).hover(s => s.bg(sel(spec) ? t.selected : t.hover))
         .on_hover((on, cx) => { if (on) this.hover = id; else if (this.hover === id) this.hover = null; cx.notify(); })
-        .tooltip(tip).on_click((e, cx) => open(cx, e.click_count >= 2))
+        .tooltip(tip).on_click((e, cx) => { this.openDiff(spec, cx, e.click_count >= 2); this.handle.focus(); })
         .child(dot)
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(title))
         .when(hovered && Boolean(tools), el => el.children(tools))
@@ -1902,20 +1811,19 @@ export default class Code extends View {
     if (target) {
       const w = this.work, change = w.unstaged.find(f => f.path === target.rel) ?? w.staged.find(f => f.path === target.rel);
       if (change) {
-        rows.push(item({ id: "tl-work", key: "work",
+        rows.push(item({ id: "tl-work", spec: this.workDiff(change, !w.unstaged.includes(change)),
           dot: div().w(9).h(9).flex_none().rounded(5).bg(this.statusColor(t, change.status)),
           title: change.untracked ? "Untracked file" : "Uncommitted changes", right: change.untracked ? "U" : change.status,
-          tip: "Your changes not yet committed", open: cx => this.openHistory(target.rel, "work", cx) }));
+          tip: "Your changes not yet committed" }));
       }
       for (const c of tl.list) {
         const withNow = { from: c.sha, to: null, path: target.rel, oldPath: c.path !== target.rel ? c.path : null, status: "M" };
-        rows.push(item({ id: `tl-${c.sha}`, key: c.sha,
+        rows.push(item({ id: `tl-${c.sha}`, spec: { from: c.parents[0] ?? EMPTY_TREE, to: c.sha, path: c.path, oldPath: c.oldPath, status: c.status },
           dot: div().w(9).h(9).flex_none().rounded(5).border_2().border_color(this.statusColor(t, c.status)),
           title: c.subject || "(no message)", right: relTime(c.at),
           tip: `${c.subject}\n${c.author} · ${new Date(c.at).toLocaleString()} · ${shortSha(c.sha)}`
             + (c.oldPath ? `\nrenamed from ${c.oldPath}` : c.path !== target.rel ? `\nthen named ${c.path}` : "")
             + "\nClick: what this commit changed in the file",
-          open: cx => this.openHistory(target.rel, c.sha, cx),
           tools: [
             ...(c.status !== "D" ? [this.iconBtn(t, `tl-now-${c.sha}`, "git-compare", "Compare this version with the file now", cx => this.openDiff(withNow, cx, true))] : []),
             this.iconBtn(t, `tl-copy-${c.sha}`, "more", `Copy commit id ${shortSha(c.sha)}`, cx => { cx.write_to_clipboard(c.sha); this.message = `Copied ${shortSha(c.sha)}`; }),
@@ -2010,19 +1918,7 @@ export default class Code extends View {
           cx => this.commitAll(cx), { strong: canCommit, h: 30 }).flex_1().justify_center().rounded_r(0))
         .child(this.btn(t, "commit-more", "▾", () => { this.commitMenu = !this.commitMenu; }, { strong: canCommit, h: 30, px: 9 }).rounded_l(0)
           .tooltip("Commit & Push, Commit & Sync"));
-    const mini = (id, label, tip, kind) => div().id(id).h(20).px(6).flex().items_center().rounded(4).cursor_pointer().text_size(11)
-      .text_color(t.muted).hover(s => s.bg(t.raised).text_color(t.foreground)).tooltip(tip)
-      .on_click((_e, cx) => { this.remoteOp(kind, cx); cx.notify(); }).child(label);
-    const syncBar = !sy ? div() : h_flex().h(22).gap(4).items_center().text_size(11).text_color(t.dim)
-      .child(svg("mods/code/git-branch.svg").size(12).flex_none())
-      .child(div().flex_none().max_w(110).truncate().text_color(t.muted).child(sy.branch ?? "detached"))
-      .child(div().flex_1().min_w(0).truncate().child(sy.upstream ? `${counts.trim() || "✓"} · ${sy.upstream}` : sy.remote ? "not published" : "no remote"))
-      .when(Boolean(sy.remote), el => el
-        .child(mini("rm-fetch", "Fetch", "Fetch from the remote (changes nothing locally)", "fetch"))
-        .child(mini("rm-pull", `↓${behind || ""}`, "Pull", "pull"))
-        .child(mini("rm-push", `↑${ahead || ""}`, sy.upstream ? "Push" : "Publish branch", sy.upstream ? "push" : "publish"))
-        .child(mini("rm-sync", "⟳", "Sync: pull, then push", "sync")));
-    return v_flex().flex_1().min_h(0)
+    return v_flex().flex_1().min_h(0).overflow_hidden()
       .child(this.section(t, "SOURCE CONTROL", [
         div().text_size(11).text_color(t.ansi2).child(`+${s.add}`), div().text_size(11).text_color(t.ansi1).child(`−${s.del}`),
         this.iconBtn(t, "view-mode", flat ? "tree" : "list", flat ? "View as tree" : "View as list", () => { this.changesTree = !this.changesTree; this.persist(); }),
@@ -2036,7 +1932,6 @@ export default class Code extends View {
           .children([["Commit", null], ["Commit & Push", "push"], ["Commit & Sync", "sync"]].map(([label, then]) =>
             h_flex().id(`cm-${label}`).h(26).px(8).items_center().rounded(5).cursor_pointer().text_size(12).text_color(t.foreground)
               .hover(s => s.bg(t.hover)).on_click((_e, cx) => { this.commitAll(cx, then); cx.notify(); }).child(label)))))
-        .child(syncBar)
         .when(Boolean(w.note), el => el.child(div().text_size(11).text_color(/failed/.test(w.note ?? "") ? t.ansi1 : t.ansi2).child(w.note)))))
       .when(Boolean(c), el => el.child(v_flex().mx(10).mb(8).p(10).gap(6).flex_none().rounded(8).bg(t.ansi1 + "18").border_1().border_color(t.ansi1 + "66")
         .child(div().text_size(12).font_weight(600).child(c.title))
@@ -2086,13 +1981,118 @@ export default class Code extends View {
         .child(svg(`mods/code/chevron-${open ? "down" : "right"}.svg`).size(11).text_color(t.dim)));
   }
 
-  sideCompare(t) {
-    const c = this.cmp, s = this.sumStats(c.files), live = c.live && c.head === this.repo?.current;
-    if (!this.repo) return v_flex().flex_1().child(this.section(t, "COMPARE")).child(div().p(12).text_size(12).text_color(t.dim).child("Not a git repository"));
+  sideSource(t) {
     return v_flex().flex_1().min_h(0)
-      .child(this.section(t, "COMPARE BRANCHES", [
-        this.btn(t, "cmp-swap", null, cx => { [c.base, c.head] = [c.head, c.base]; this.loadCompare(cx); }, { icon: "swap", h: 22, px: 6, bg: t.chrome }),
-        this.btn(t, "cmp-reset", null, cx => { c.base = this.repo.base; c.head = this.repo.current; this.loadCompare(cx); }, { icon: "refresh", h: 22, px: 6, bg: t.chrome })]))
+      .child(this.sideChanges(t))
+      .when(Boolean(this.repo), el => el.child(this.graphPanel(t)).child(this.comparePanel(t)));
+  }
+
+  // The collapsible header of a Source Control section.
+  panelHead(t, id, title, open, onToggle, right) {
+    return h_flex().id(id).h(28).flex_none().px(8).gap(5).items_center().cursor_pointer().border_t(1).border_color(t.border)
+      .hover(s => s.bg(t.hover))
+      .on_click((_e, cx) => { onToggle(); this.persist(); cx.notify(); })
+      .child(svg(`mods/code/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim))
+      .child(div().flex_none().text_size(11).font_weight(700).text_color(t.muted).child(title))
+      .child(div().flex_1()).children(right);
+  }
+
+  graphPanel(t) {
+    const g = this.graph, sy = this.work.sync, open = this.graphOpen;
+    const mini = (id, label, tip, onClick) => div().id(id).h(20).px(6).flex().flex_none().items_center().rounded(4).cursor_pointer().text_size(11)
+      .text_color(t.muted).hover(s => s.bg(t.raised).text_color(t.foreground)).tooltip(tip)
+      .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); cx.notify(); }).child(label);
+    const head = this.panelHead(t, "graph-head", "GRAPH", open, () => { this.graphOpen = !open; }, [
+      mini("g-scope", g.all ? "All branches" : "This branch", "Show the current branch or all branches", () => { g.all = !g.all; }),
+      ...(sy?.remote ? [
+        mini("rm-fetch", "Fetch", "Fetch from the remote (changes nothing locally)", cx => this.remoteOp("fetch", cx)),
+        mini("rm-pull", `↓${sy.behind || ""}`, "Pull", cx => this.remoteOp("pull", cx)),
+        mini("rm-push", `↑${sy.ahead || ""}`, sy.upstream ? "Push" : "Publish branch", cx => this.remoteOp(sy.upstream ? "push" : "publish", cx))] : []),
+      this.iconBtn(t, "g-ref", "refresh", "Refresh", () => { g.rev++; }),
+    ]);
+    if (!open) return head;
+    const side = Math.max(300, (this.height ?? 800) - 64);
+    const height = Math.round(Math.max(90, Math.min(side - 230, this.graphH ?? side * 0.5)));
+    return v_flex().flex_none().h(height).min_h(0)
+      .child(this.vDivider(t, "g-resize", "graph", height))
+      .child(head)
+      .child(g.error ? div().p(10).text_size(12).text_color(t.ansi1).child(g.error)
+        : !g.layout ? div().p(10).text_size(12).text_color(t.dim).child("Loading commits…")
+        : !g.commits.length ? div().p(10).text_size(12).text_color(t.dim).child("No commits yet")
+        : this.graphList(t));
+  }
+
+  // Commits with their lanes; an expanded commit is followed by its changed files. One fixed row height (virtual list).
+  graphList(t) {
+    const g = this.graph, rowH = 24, lane = 11;
+    const colors = [t.ansi4, t.ansi2, t.ansi5, t.ansi3, t.ansi6, t.ansi1, t.accent];
+    const w = 14 + Math.min(g.layout.width, 8) * lane, wide = this.sideW >= 360;
+    const headSha = g.commits.find(c => c.refs.some(r => r.kind === "head"))?.sha;
+    const items = [];
+    g.commits.forEach((c, i) => {
+      items.push({ key: `c:${c.sha}`, c, row: g.layout.rows[i] });
+      const o = g.open.get(c.sha);
+      if (!o) return;
+      // Under an open commit only the lanes that go on are drawn, straight down.
+      const r = g.layout.rows[i], through = { col: -1, top: false, bottom: false, into: [], out: [], pass: [...new Set([...r.pass, ...r.out, ...(r.bottom ? [r.col] : [])])] };
+      if (!o.files?.length) items.push({ key: `n:${c.sha}`, row: through, note: o.error ?? (o.files ? "No file changes" : "Loading files…") });
+      else o.files.forEach((f, n) => items.push({ key: `f:${c.sha}:${n}`, c, f, row: through }));
+    });
+    if (g.commits.length >= g.limit) items.push({ key: "more", note: g.loading ? "Loading…" : "Load more commits…" });
+    const byKey = new Map(items.map(x => [x.key, x]));
+    const active = this.docs[this.active];
+    const spec = x => ({ from: x.c.parents[0] ?? EMPTY_TREE, to: x.c.sha, path: x.f.path, status: x.f.status });
+    const render = x => {
+      const base_ = h_flex().w_full().h(rowH).flex_none().pr(8).gap(6).items_center().cursor_pointer();
+      const lanes = x.row ? this.graphCell(t, x.row, w, rowH, colors, x.c?.sha === headSha, lane).overflow_hidden() : div().w(w).flex_none();
+      if (x.note) return base_.bg(t.chrome).hover(s => s.bg(t.hover)).child(lanes).child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(x.note));
+      if (x.f) {
+        const f = x.f, cut_ = f.path.lastIndexOf("/"), name = f.path.slice(cut_ + 1), dir = f.path.slice(0, Math.max(0, cut_));
+        const sel = active?.kind === "diff" && active.key === `${spec(x).from}|${x.c.sha}|${f.path}`;
+        return base_.bg(sel ? t.selected : t.chrome).hover(s => s.bg(sel ? t.selected : t.hover)).tooltip(f.path)
+          .child(lanes).child(this.badge(name))
+          .child(h_flex().flex_1().min_w(0).gap(6).items_center()
+            .child(div().flex_shrink(0).max_w(180).truncate().text_size(12).text_color(f.status === "D" ? t.dim : t.foreground).child(name))
+            .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(dir)))
+          .child(div().w(12).flex_none().text_right().text_size(11).font_weight(700).text_color(this.statusColor(t, f.status)).child(f.status));
+      }
+      const c = x.c, open = g.open.has(c.sha);
+      return base_.bg(open ? t.selected : t.chrome).hover(s => s.bg(open ? t.selected : t.hover))
+        .tooltip(`${c.subject}\n${c.author} · ${new Date(c.at).toLocaleString()} · ${shortSha(c.sha)}\nRight-click copies the commit id`)
+        .child(lanes)
+        .child(h_flex().flex_1().min_w(0).gap(6).items_center()
+          .child(div().flex_shrink(1).min_w(0).truncate().text_size(12).text_color(c.parents.length > 1 ? t.muted : t.foreground).child(c.subject))
+          .when(wide, el => el.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(c.author))))
+        .children(c.refs.slice(0, wide ? 2 : 1).map(r => this.refBadge(t, r).max_w(100).overflow_hidden()));
+    };
+    return div().flex_1().min_h(0).relative()
+      .child(v_virtual_list("graph-list", items.length, rowH, i => items[i].key,
+        range => this.safeRows(items.slice(range.start, range.end), range.start, render, t, rowH)).track_scroll(this.graphScroll)
+        .on_item_click((key, cx) => {
+          const x = byKey.get(key);
+          if (!x) return;
+          if (key === "more") g.limit += 200;
+          else if (x.f) { this.openDiff(spec(x), cx); this.handle.focus(); }
+          else if (x.c) this.toggleCommit(x.c, cx);
+          cx.notify();
+        })
+        .on_item_secondary_click((key, _e, cx) => {
+          const c = byKey.get(key)?.c;
+          if (!c) return;
+          cx.write_to_clipboard(c.sha); this.message = `Copied ${shortSha(c.sha)}`; cx.notify();
+        }).size_full())
+      .child(Scrollbar.vertical("graph-list").viewport_from_layout().absolute().inset_0());
+  }
+
+  comparePanel(t) {
+    const c = this.cmp, s = this.sumStats(c.files), live = c.live && c.head === this.repo?.current;
+    const open = this.cmpOpen;
+    const head = this.panelHead(t, "cmp-head", "COMPARE", open, () => { this.cmpOpen = !open; c.error = null; }, open ? [
+      this.iconBtn(t, "cmp-swap", "swap", "Swap base and compare", cx => { [c.base, c.head] = [c.head, c.base]; this.loadCompare(cx); }),
+      this.iconBtn(t, "cmp-reset", "refresh", "Reset to the default base and the current branch", cx => { c.base = this.repo.base; c.head = this.repo.current; this.loadCompare(cx); })] : []);
+    if (!open) return head;
+    const height = Math.round(Math.max(120, ((this.height ?? 800) - 64) * 0.4));
+    const body = v_flex().id("cmp-body").flex_1().min_h(0).overflow_y_scrollbar()
       .child(v_flex().flex_none().gap(8).pb(8)
         .child(this.refButton(t, "base", "BASE")).when(this.picker === "base", el => el.child(this.refPicker(t, "base")))
         .child(this.refButton(t, "head", "COMPARE")).when(this.picker === "head", el => el.child(this.refPicker(t, "head")))
@@ -2106,30 +2106,13 @@ export default class Code extends View {
           .child(div().text_color(t.ansi2).child(`+${s.add}`)).child(div().text_color(t.ansi1).child(`−${s.del}`))
           .when(Boolean(c.info), el => el.child(div().text_color(t.muted).child(`↑${c.info.ahead} ↓${c.info.behind}`)))
           .when(c.loading, el => el.child(div().text_color(t.dim).child("loading…")))))
-      .child(v_flex().id("cmp-tree").flex_1().min_h(0).overflow_y_scrollbar().px(4).pb(6).text_size(13)
+      .child(v_flex().id("cmp-tree").flex_none().px(4).pb(6).text_size(13)
         .children(c.from ? this.changeTree(t, "c", c.files, f => ({ from: c.from, to: c.to, path: f.path, status: f.status }), {
           actions: f => f.status !== "D" && this.repo ? [this.iconBtn(t, `c-open-${f.path}`, "file", "Open file",
             cx => this.open(`${this.repo.root}/${f.path}`, this.repo.on, cx, true))] : [] }) : [])
         .when(!c.files.length && !c.loading, el => el.child(div().p(10).text_size(12).text_color(c.error ? t.ansi1 : t.dim)
           .child(c.error || (live ? "No differences (including uncommitted changes)" : "No differences")))));
-  }
-
-  sideGraph(t) {
-    if (!this.repo) return v_flex().flex_1().child(this.section(t, "BRANCHES")).child(div().p(12).text_size(12).text_color(t.dim).child("Not a git repository"));
-    const row = b => h_flex().id(`br-${b.name}`).h(24).flex_none().px(10).gap(6).items_center().rounded(5).cursor_pointer().hover(s => s.bg(t.hover))
-      .on_click((_e, cx) => this.jumpTo(b.name, cx))
-      .child(svg("mods/code/git-branch.svg").size(12).flex_none().text_color(b.remote ? t.ansi4 : t.ansi2))
-      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(b.name === this.repo.current ? t.foreground : t.muted).child(b.name))
-      .when(b.name === this.repo.current, el => el.child(div().w(6).h(6).rounded(3).bg(t.accent)));
-    const local = this.repo.list.filter(b => !b.remote), remote = this.repo.list.filter(b => b.remote);
-    return v_flex().flex_1().min_h(0)
-      .child(this.section(t, "BRANCHES · click to find in history", [
-        this.btn(t, "g-all", this.graph.all ? "All branches" : "Current branch", cx => { this.graph.all = !this.graph.all; this.loadGraph(cx); }, { h: 22, px: 8, bg: t.chrome })]))
-      .child(v_flex().id("branches").flex_1().min_h(0).overflow_y_scrollbar().px(4).pb(6)
-        .child(div().px(10).pt(4).pb(2).text_size(10).font_weight(600).text_color(t.dim).child(`LOCAL  ${local.length}`))
-        .children(local.map(row))
-        .child(div().px(10).pt(10).pb(2).text_size(10).font_weight(600).text_color(t.dim).child(`REMOTE  ${remote.length}`))
-        .children(remote.slice(0, 300).map(row)));
+    return v_flex().flex_none().h(height).min_h(0).child(head).child(body);
   }
 
   // ---- diff find / line selection ----
@@ -2146,10 +2129,10 @@ export default class Code extends View {
     return this.find.hits;
   }
 
-  // The diff on screen: a diff tab, or the one inside a file history tab.
+  // The diff on screen.
   activeDiff() {
     const d = this.docs[this.active];
-    return d?.kind === "diff" ? d : d?.kind === "history" ? d.diff ?? null : null;
+    return d?.kind === "diff" ? d : null;
   }
 
   jumpHit(step) {
@@ -2218,16 +2201,9 @@ export default class Code extends View {
   }
 
   diffKey(e, cx) {
-    const doc = this.activeDiff(), hist = this.docs[this.active]?.kind === "history" ? this.docs[this.active] : null;
+    const doc = this.activeDiff();
     const m = e.modifiers, mod = (m.control || m.platform) && !m.alt && !m.shift, k = e.key.toLowerCase();
     const done = () => { cx.stop_propagation(); cx.notify(); };
-    // File history: Up/Down walk through the commits.
-    if (hist && !this.find.focused && !mod && (k === "up" || k === "down")) {
-      const list = this.historyEntries(hist), at = list.findIndex(x => x.id === hist.pick);
-      const next = list[Math.max(0, Math.min(list.length - 1, at + (k === "down" ? 1 : -1)))];
-      if (next && next.id !== hist.pick) { this.pickHistory(hist, next.id, cx); this.histScroll.scroll_to_item(list.indexOf(next)); }
-      return done();
-    }
     if (!doc) return;
     if (mod && k === "f") { this.find.open = true; this.find.rows = null; this.findInput.focus(); return done(); }
     if (k === "f3") { this.jumpHit(m.shift ? -1 : 1); return done(); }
@@ -2324,8 +2300,8 @@ export default class Code extends View {
 
   // One row of the history graph, drawn with boxes: lanes are 2px lines, a commit is a dot,
   // a merge or a branch-off is an elbow from the dot's lane to the other lane.
-  graphCell(t, row, w, h, colors, head) {
-    const lane = 14, x = i => 9 + i * lane, mid = Math.round(h / 2), els = [];
+  graphCell(t, row, w, h, colors, head, lane = 14) {
+    const x = i => 9 + i * lane, mid = Math.round(h / 2), els = [];
     if (!row) return div().w(w).h(h).flex_none();
     const color = i => colors[i % colors.length];
     const v = (i, y0, y1) => els.push(div().absolute().left(x(i) - 1).top(y0).w(2).h(Math.max(1, y1 - y0)).bg(color(i)));
@@ -2335,9 +2311,11 @@ export default class Code extends View {
     if (row.bottom) v(row.col, mid, h);
     for (const j of row.into) { v(j, 0, mid); hz(j, row.col, j); }
     for (const k of row.out) { v(k, mid, h); hz(row.col, k, k); }
-    const r = head ? 6 : 4;
-    els.push(div().absolute().left(x(row.col) - r).top(mid - r).w(r * 2).h(r * 2).rounded(r)
-      .bg(head ? t.background : color(row.col)).border_2().border_color(color(row.col)));
+    if (row.col >= 0) { // -1: only lanes passing by (the file rows under an open commit)
+      const r = head ? 6 : 4;
+      els.push(div().absolute().left(x(row.col) - r).top(mid - r).w(r * 2).h(r * 2).rounded(r)
+        .bg(head ? t.background : color(row.col)).border_2().border_color(color(row.col)));
+    }
     return div().w(w).h(h).flex_none().relative().children(els);
   }
 
@@ -2356,75 +2334,6 @@ export default class Code extends View {
       .child(ref.kind === "tag" ? "🏷" : ref.kind === "head" ? "●" : "").child(ref.name);
   }
 
-  graphView(t) {
-    const g = this.graph, rowH = 28;
-    const colors = [t.ansi4, t.ansi2, t.ansi5, t.ansi3, t.ansi6, t.ansi1, t.accent];
-    const w = 16 + (g.layout?.width ?? 1) * 14;
-    const headSha = g.commits.find(c => c.refs.some(r => r.kind === "head"))?.sha;
-    const row = (c, i) => {
-      const sel = g.selected === c.sha;
-      return h_flex().id(`cm-${c.sha}`).w_full().h(rowH).flex_none().pr(12).gap(8).items_center().cursor_pointer()
-        .bg(sel ? t.selected : t.background).hover(s => s.bg(sel ? t.selected : t.hover))
-        .child(this.graphCell(t, g.layout.rows[i], w, rowH, colors, c.sha === headSha))
-        .child(h_flex().flex_1().min_w(0).gap(5).items_center()
-          .children(c.refs.slice(0, 4).map(r => this.refBadge(t, r)))
-          .child(div().flex_1().min_w(0).truncate().text_color(c.parents.length > 1 ? t.muted : t.foreground).child(c.subject)))
-        .child(div().w(130).flex_none().truncate().text_size(12).text_color(t.muted).child(c.author))
-        .child(div().w(40).flex_none().text_right().text_size(12).text_color(t.dim).child(relTime(c.at)))
-        .child(div().w(62).flex_none().text_right().font_family(mono()).text_size(11).text_color(t.dim).child(shortSha(c.sha)));
-    };
-    const d = g.detail;
-    return v_flex().flex_1().min_h(0)
-      .child(h_flex().h(38).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border).bg(t.surface)
-        .child(svg("mods/code/git-graph.svg").size(15).text_color(t.accent))
-        .child(div().font_weight(600).child("History"))
-        .child(div().text_size(11).text_color(t.dim).child(g.loading ? "loading…" : `${g.commits.length} commits`))
-        .child(div().flex_1())
-        .child(h_flex().p(2).gap(2).rounded(7).bg(t.raised)
-          .child(this.btn(t, "g-cur", `This branch (${this.repo?.current ?? "HEAD"})`, cx => { g.all = false; this.loadGraph(cx); }, { active: !g.all, h: 22, px: 8, bg: t.raised }))
-          .child(this.btn(t, "g-all2", "All branches", cx => { g.all = true; this.loadGraph(cx); }, { active: g.all, h: 22, px: 8, bg: t.raised })))
-        .when(g.commits.length >= g.limit, el => el.child(this.btn(t, "g-more", "Load more", cx => { g.limit += 400; this.loadGraph(cx); }, { h: 24 })))
-        .child(this.btn(t, "g-ref", null, cx => this.loadGraph(cx), { icon: "refresh", h: 24, px: 7 })))
-      .child(h_flex().h(26).flex_none().px(12).gap(14).items_center().text_size(11).text_color(t.dim).bg(t.background).border_b(1).border_color(t.border)
-        .child(h_flex().gap(5).items_center().child(div().w(8).h(8).rounded(4).bg(t.ansi4)).child("a commit"))
-        .child(h_flex().gap(5).items_center().child(div().w(2).h(12).bg(t.ansi2)).child("a branch line (each color is a branch)"))
-        .child(h_flex().gap(5).items_center().child(div().w(10).h(10).rounded(5).border_2().border_color(t.accent)).child("where you are (HEAD)"))
-        .child(div().flex_1())
-        .child(div().child("Click a commit to see the files it changed")))
-      .when(Boolean(g.layout), el => el.child(h_flex().h(24).flex_none().pr(12).gap(8).items_center().text_size(10).font_weight(600).text_color(t.dim).border_b(1).border_color(t.border)
-        .child(div().w(w).flex_none().pl(8).child("GRAPH"))
-        .child(div().flex_1().child("MESSAGE"))
-        .child(div().w(130).flex_none().child("AUTHOR"))
-        .child(div().w(40).flex_none().text_right().child("WHEN"))
-        .child(div().w(62).flex_none().text_right().child("COMMIT"))))
-      .child(!this.repo ? div().p(16).text_color(t.dim).child("Not a git repository")
-        : g.error ? div().p(16).text_color(t.ansi1).child(g.error)
-        : !g.layout ? div().p(16).text_color(t.dim).child("Loading commits…")
-        : div().flex_1().min_h(0).relative().text_size(13)
-          .child(v_virtual_list("graph-list", g.commits.length, rowH, i => g.commits[i].sha,
-            range => this.safeRows(g.commits.slice(range.start, range.end), range.start, row, t, rowH)).track_scroll(this.graphScroll)
-            .on_item_click((key, cx) => { const c = g.commits.find(x => x.sha === key); if (c) this.selectCommit(c, cx); }).size_full())
-          .child(Scrollbar.vertical("graph-list").viewport_from_layout().absolute().inset_0()))
-      .when(Boolean(d), el => el.child(h_flex().h(270).flex_none().border_t(1).border_color(t.border).bg(t.surface)
-        .child(v_flex().w(340).flex_none().p(14).gap(8).border_r(1).border_color(t.border)
-          .child(div().font_weight(600).text_size(14).child(d.commit.subject))
-          .child(h_flex().gap(6).flex_wrap().children(d.commit.refs.map(r => this.refBadge(t, r))))
-          .child(div().text_size(12).text_color(t.muted).child(`${d.commit.author} · ${new Date(d.commit.at).toLocaleString()}`))
-          .child(div().font_family(mono()).text_size(11).text_color(t.dim).child(d.commit.sha))
-          .when(d.commit.parents.length > 0, el => el.child(div().font_family(mono()).text_size(11).text_color(t.dim)
-            .child(`parent${d.commit.parents.length > 1 ? "s" : ""}: ${d.commit.parents.map(shortSha).join(", ")}`)))
-          .when(Boolean(d.files), el => el.child(h_flex().gap(10).text_size(12)
-            .child(div().child(`${d.files.length} files`))
-            .child(div().text_color(t.ansi2).child(`+${this.sumStats(d.files).add}`))
-            .child(div().text_color(t.ansi1).child(`−${this.sumStats(d.files).del}`))))
-          .child(div().flex_1())
-          .child(this.btn(t, "g-close", "Close details", () => { g.selected = null; g.detail = null; }, { h: 24 })))
-        .child(v_flex().id("commit-files").flex_1().min_w(0).overflow_y_scrollbar().p(4).text_size(13)
-          .children(d.files ? this.changeTree(t, `g${shortSha(d.commit.sha)}`, d.files,
-            f => ({ from: d.commit.parents[0] ?? EMPTY_TREE, to: d.commit.sha, path: f.path, status: f.status })) : [])
-          .when(!d.files, el => el.child(div().p(10).text_size(12).text_color(d.error ? t.ansi1 : t.dim).child(d.error || "Loading files…"))))));
-  }
-
   fileView(t, doc, i) {
     const button = (id, label, onClick, strong) => this.btn(t, id, label, onClick, { strong, h: 24 });
     const banner = (text, actions, color) => h_flex().flex_none().px(12).py(6).gap(8).items_center().bg(t.raised).border_b(1).border_color(t.border)
@@ -2435,8 +2344,8 @@ export default class Code extends View {
       .child(h_flex().h(28).flex_none().px(12).gap(6).items_center().text_size(11).text_color(t.dim).bg(t.background)
         .child(div().flex_1().min_w(0).truncate().child((doc.on ? `${doc.on}: ` : "") + doc.path))
         .child(this.btn(t, "f-reveal", "Reveal in Explorer", cx => { if (this.reveal(doc, cx)) this.setView("explorer", cx); }, { h: 20, px: 8, icon: "files" }))
-        .when(Boolean(rel), el => el.child(this.btn(t, "f-timeline", "File history", cx => this.openHistory(rel, null, cx),
-          { h: 20, px: 8, icon: "git-graph" }).tooltip("The commits that changed this file, with their diffs")))
+        .when(Boolean(rel), el => el.child(this.btn(t, "f-timeline", "Timeline", cx => { this.tl.open = true; this.setView("explorer", cx); },
+          { h: 20, px: 8, icon: "git-graph" }).tooltip("The commits that changed this file, in the Explorer")))
         .when(Boolean(change), el => el.child(this.btn(t, "f-diff", `View changes (${change.status})`, cx => this.openDiff(
           this.workDiff(change, !this.work.unstaged.includes(change)), cx, true), { h: 20, px: 8 }))))
       .when(Boolean(doc.conflict), el => el.child(banner("This file changed on disk since you opened it.", [
@@ -2452,9 +2361,7 @@ export default class Code extends View {
   }
 
   tabTitle(d) {
-    if (d.kind === "graph") return { name: "History", icon: "git-graph" };
-    if (d.kind === "history") return { name: base(d.rel), sub: "history", icon: "git-graph" };
-    if (d.kind === "diff") return { name: base(d.path), sub: d.to ? "commit" : d.from === "--cached" ? "staged" : d.from === "" || d.from === "HEAD" || d.from === EMPTY_TREE ? "changes" : "compare" };
+    if (d.kind === "diff") return { name: base(d.path), sub: d.to ? shortSha(d.to) : d.from === "--cached" ? "staged" : d.from === "" || d.from === "HEAD" || d.from === EMPTY_TREE ? "changes" : "compare" };
     return { name: base(d.path), sub: d.on ? `@${d.on}` : null };
   }
 
@@ -2484,7 +2391,7 @@ ${e?.stack ?? ""}`); }
         this.creating = null; this.treeSel = null; this.repo = null; this.work.note = null;
         this.folders = new Set(); this.entries = new Map(); this.revealedDoc = null; this.tlDoc = null; this.tl.key = null; this.tl.list = [];
         this.work = { ...this.work, staged: [], unstaged: [], sync: null, error: null, at: 0 };
-        this.graph = { ...this.graph, commits: [], layout: null, selected: null, detail: null };
+        this.resetGraph();
         this.restoreSession(cx);
         this.loadTree(cx); this.loadRepo(cx);
         this.persist();
@@ -2516,7 +2423,7 @@ ${e?.stack ?? ""}`); }
     const t = theme(), doc = this.docs[this.active];
     if (doc !== this.revealedDoc) { this.revealedDoc = doc; if (doc?.kind === "file") this.reveal(doc, cx); }
     if (doc?.kind === "file") this.tlDoc = doc;
-    if (!checking()) this.ensureTimeline(cx);
+    if (!checking()) { this.ensureTimeline(cx); this.ensureSource(cx); }
 
     // ---- top bar: views + repo ----
     const changes = new Set([...this.work.staged, ...this.work.unstaged].map(f => f.path)).size, compact = (this.width ?? 1400) < 1050;
@@ -2549,8 +2456,7 @@ ${e?.stack ?? ""}`); }
 
     // ---- sidebar ----
     const side = !this.sidebar ? null : v_flex().w(Math.min(this.sideW, Math.max(180, (this.width ?? 1400) - 360))).h_full().flex_none().min_h(0).bg(t.chrome).border_r(1).border_color(t.border)
-      .child(this.view === "explorer" ? this.sideExplorer(t) : this.view === "search" ? this.sideSearch(t) : this.view === "changes" ? this.sideChanges(t)
-        : this.view === "compare" ? this.sideCompare(t) : this.sideGraph(t));
+      .child(this.view === "explorer" ? this.sideExplorer(t) : this.view === "search" ? this.sideSearch(t) : this.sideSource(t));
 
     // ---- tabs ----
     const tabs = h_flex().id("code-tabs").h(36).w_full().flex_none().overflow_x_scroll().bg(t.chrome).border_b(1).border_color(t.border)
@@ -2575,11 +2481,9 @@ ${e?.stack ?? ""}`); }
     let body;
     if (!doc) body = v_flex().flex_1().items_center().justify_center().gap(8).text_color(t.dim)
       .child(div().text_size(16).text_color(t.muted).child("Nothing open"))
-      .child(div().text_size(12).child("Explorer: open files · Changes: your uncommitted diff · Compare: branch vs main · Graph: history"))
+      .child(div().text_size(12).child("Explorer: open files and their Timeline · Source Control: changes, commit graph, branch compare"))
       .child(div().text_size(12).child("Ctrl+S save · Ctrl+W close · Ctrl+B sidebar · double-click a diff to keep its tab"));
-    else if (doc.kind === "graph") body = this.graphView(t);
     else if (doc.kind === "diff") body = this.diffView(t, doc);
-    else if (doc.kind === "history") body = this.historyView(t, doc);
     else body = this.fileView(t, doc, this.active);
 
     const main = v_flex().flex_1().h_full().min_w(0).min_h(0).bg(t.background).child(tabs).child(body);
@@ -2607,7 +2511,7 @@ ${e?.stack ?? ""}`); }
           if (e.pressed_button !== "left") { this.vdrag = null; this.persist(); cx.notify(); return; }
           const dy = (e.position.y - v.y) / (settings().zoom || 1);
           if (v.kind === "tl") this.tlH = Math.round(Math.max(90, Math.min(Math.max(120, (this.sideH || 600) - 110), v.h - dy)));
-          else this.histH = Math.round(Math.max(60, Math.min(Math.max(120, (this.height ?? 800) - 220), v.h + dy)));
+          else this.graphH = Math.round(Math.max(90, Math.min(Math.max(120, (this.height ?? 800) - 294), v.h - dy)));
           cx.notify(); return;
         }
         if (!this.drag) return;

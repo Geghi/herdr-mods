@@ -1,14 +1,14 @@
 # Workbench
 
 A VS Code-style editor that opens as a tab: browse and edit files, review working changes, compare
-your branch with main, and read the git history with diffs, all inside one Editor tab that follows
+branches, and read the commit graph with diffs, all inside one Editor tab that follows
 the space you are in, on this computer or on an ssh machine.
 
 ![Workbench](preview.png)
 
 ## What you see
 
-- **Top bar:** four view icons on the left: Explorer, Changes, Compare, History. In the middle, the
+- **Top bar:** three views on the left: Explorer, Search, Source Control. In the middle, the
   repo name and a branch pill (`⎇ branch ▸`) that opens the branch switcher. On the right, a toggle
   for the sidebar.
 - **Sidebar** (default 300 px, drag its right edge to resize, drag below 120 px to hide it, double-click
@@ -29,29 +29,29 @@ the space you are in, on this computer or on an ssh machine.
     count and each match as a row with ~16 characters before it, the match highlighted and the line
     number. Clicking a match opens the file with the match selected. Header buttons: search again,
     tree/list, collapse/expand all, clear. A selected word in the open file pre-fills the field.
-  - **Changes:** a commit message box and VS Code's one big button: ✓ Commit (staged files only if
+  - **Source Control** (laid out like VS Code, three stacked parts): a commit message box and VS Code's one big button: ✓ Commit (staged files only if
     any are staged, else everything) with a ▾ menu (Commit, Commit & Push, Commit & Sync); with no
     changes it becomes ☁ Publish Branch (no upstream) or ⟳ Sync Changes ↓n ↑m (behind/ahead).
-    Under it a branch line: branch, ↓behind ↑ahead · upstream, and small Fetch / ↓ Pull / ↑ Push /
-    ⟳ Sync buttons. Below them, STAGED CHANGES and CHANGES
+    Below it, STAGED CHANGES and CHANGES
     sections, shown as a folder tree or a flat list. Each row shows a status letter (M/A/D/R/U)
     and +/− counts. Hovering a row shows open / discard / stage-or-unstage buttons. A ⋯ menu adds
     "Add to .gitignore", "Add folder to .gitignore", "Ignore all *.ext files", "Copy path" and
     "Copy full path". Discarding asks for confirmation in a red banner.
-  - **Compare:** two branch pickers, base (defaults to main/master) and target (defaults to the
-    current branch), with a swap button and an "Include uncommitted changes" checkbox. Below them, the tree of
-    files changed since the merge base, with ahead/behind counts.
-  - **History:** branch scope (current branch or all), then the commit list.
-- **Main area:** document tabs (files, diffs, the History graph) with an unsaved dot. Files open in a
+    Under them, **GRAPH** (collapsible, drag its top edge to resize): one row per commit with graph
+    lanes and ref badges, a This branch / All branches switch, Fetch, ↓ Pull, ↑ Push and Refresh in its
+    header. Clicking a commit expands its changed files under it; clicking a file opens that commit's
+    diff. Right-click a commit to copy its id. It reloads by itself when a branch tip or HEAD moves.
+    At the bottom, **COMPARE** (collapsed by default): base (defaults to main/master) and target
+    (defaults to the current branch) pickers, swap, "Include uncommitted changes", and the files
+    changed since the merge base with ahead/behind counts.
+- **Main area:** document tabs (files and diffs) with an unsaved dot. Files open in a
   code editor with syntax colors picked from the file name. Diffs show the file's path in their header: clicking it, or the "Open file" button next to it
   (left of the switches, so it's never cut off), opens the file as it is now in an editor tab
   (not for deleted files). In Changes and Compare, Ctrl+click on a row does the same, a plain click
   opens the diff, and hovering a row shows an Open file icon. Diffs also have two switches in their header:
   Changes / Full file (only the changed parts with 4 lines of context, or the whole file with the
   changes marked, scrolled to the first change) and Unified / Split. Both are remembered. Red and
-  green line backgrounds, line numbers on both sides. History shows one row per commit:
-  graph lanes, ref badges, subject, author and relative time. Clicking a commit lists its changed
-  files as a tree, and each one opens as a diff.
+  green line backgrounds, line numbers on both sides.
 - **Status bar:** `Local` or `SSH: <machine>`, branch and "N changed"/"clean", the last message,
   then for an open file its line count, CRLF/LF, UTF-8, language and a Save/Saved button.
 - Under 1050 px the top bar and sidebar shrink to a compact form.
@@ -83,7 +83,7 @@ the space you are in, on this computer or on an ssh machine.
 - Open files that were not edited reload after a branch switch or a pull.
 - Sidebar width, view, tree/list mode and open files are kept per space.
 - `tab.new` props: `open` (a path or a list of paths, relative to the space folder) opens files, and
-  `view` (`explorer`, `changes`, `compare`, `graph`) picks the starting view.
+  `view` (`explorer`, `search`, `changes`; `compare` and `graph` open Source Control with that section) picks the starting view.
 - Search runs `git grep -n --column -I --untracked` in the space folder, on the space's machine;
   regex mode is `-P`, falling back to `-E`. Outside a git repo it doesn't run and says why:
   `git grep --no-index` walks the whole tree whatever `--max-depth` says (a home folder took
@@ -126,5 +126,5 @@ the space you are in, on this computer or on an ssh machine.
 - Ctrl+Shift+Y opens the Editor at the space's folder; a second press returns to the same tab.
 - Editing a file and pressing Ctrl+S saves it, also on an ssh machine.
 - Changes lists staged and unstaged files; stage, unstage, discard and .gitignore work.
-- Compare shows the files changed against main; History shows commits and their diffs.
+- Compare shows the files changed against main; the Graph expands commits and opens their diffs.
 - Ctrl+F4 closes the open file, not the Editor tab.
