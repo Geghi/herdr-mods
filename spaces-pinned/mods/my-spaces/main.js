@@ -595,7 +595,6 @@ export default class Spaces extends View {
         cx.notify();
       })
       .on_mouse_down("right", () => this.menu(w))
-      .on_hover((h, cx) => { const was = this.hov; this.hov = h ? w.id : (this.hov === w.id ? null : this.hov); if (was !== this.hov) cx.notify(); })
       .child(
         h_flex()
           .gap(9)
@@ -605,13 +604,13 @@ export default class Spaces extends View {
           .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(from ?? ""))
           .when(Boolean(this.agentMarks(w, t)), (el) => el.child(this.agentMarks(w, t)))
-          .when(pinned || this.hov === w.id, (el) => el.child(
+          .child(
             svg(pinned ? "mods/workspace-chrome/pin-off.svg" : "mods/workspace-chrome/pin.svg").id(`pin-${w.id}`).size(13).flex_none()
-              .text_color(pinned ? t.foreground : t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
+              .text_color(pinned ? t.foreground : t.dim).opacity(pinned ? 1 : 0.35).cursor_pointer().hover((s) => s.text_color(t.foreground))
               .tooltip(pinned ? "Unpin" : "Pin to top")
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
-              .on_click((_e, cx) => { cx.stop_propagation(); this.togglePin(w.id); cx.notify(); }))),
+              .on_click((_e, cx) => { cx.stop_propagation(); this.togglePin(w.id); cx.notify(); })),
       );
   }
 
