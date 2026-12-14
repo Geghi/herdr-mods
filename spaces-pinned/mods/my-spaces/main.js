@@ -605,12 +605,13 @@ export default class Spaces extends View {
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(from ?? ""))
           .when(Boolean(this.agentMarks(w, t)), (el) => el.child(this.agentMarks(w, t)))
           .child(
-            svg(pinned ? "mods/workspace-chrome/pin-off.svg" : "mods/workspace-chrome/pin.svg").id(`pin-${w.id}`).size(13).flex_none()
-              .text_color(pinned ? t.foreground : t.dim).opacity(pinned ? 1 : 0.35).cursor_pointer().hover((s) => s.text_color(t.foreground))
+            div().id(`pin-${w.id}`).flex_none().size(22).rounded(5).flex().items_center().justify_center().cursor_pointer()
+              .hover((s) => s.bg(t.raised ?? t.hover))
               .tooltip(pinned ? "Unpin" : "Pin to top")
-              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.togglePin(w.id); cx.notify(); })
               .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
-              .on_click((_e, cx) => { cx.stop_propagation(); this.togglePin(w.id); cx.notify(); })),
+              .child(svg(pinned ? "mods/workspace-chrome/pin-off.svg" : "mods/workspace-chrome/pin.svg").size(13)
+                .text_color(pinned ? t.foreground : t.dim).opacity(pinned ? 1 : 0.4))),
       );
   }
 
