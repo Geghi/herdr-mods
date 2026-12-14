@@ -2,7 +2,7 @@
 // Works on this machine and on ssh machines (reads with readTextFile {on}, git and saves through exec there).
 import { View, div, svg, image, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, run, home, exec, hc, notify, readTextFile, writeTextFile, theme, settings, window as hwin, props, shared, nextCommand, checking } from "herdr";
+import { spaces, panes, focused, run, home, exec, hc, notify, readTextFile, writeTextFile, theme, settings, appHome, window as hwin, props, shared, nextCommand, checking } from "herdr";
 import { gitIn, repoRoot, branches, workingChanges, syncState, fetchRemote, pullMerge, pushBranch, stage, unstage, discard, changedFiles, mergeBase, aheadBehind, fileDiff, unifiedRows, splitRows, textAsAdded, commits, fileHistory, layoutGraph, buildTree, relTime, EMPTY_TREE } from "./git.js";
 import { fileIcon } from "./icons.js";
 import { searchFiles, listFiles, fuzzy } from "./search.js";
@@ -220,19 +220,27 @@ $destination`, temp, name);
 }
 
 // A path this computer can read: the file itself, or an scp copy in a new temp folder.
-async function localCopy(path, on) {
+async function localCopy(path, on, inApp) {
   if (!on) return path;
   const windows = hwin()?.platform === "windows";
   const machine = await sshMachine(on);
-  const dir = windows
+  // inApp: image() only loads files under the app folder, so the copy goes to a hidden folder there.
+  const rel = `mods/code/.view/${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  const abs = `${appHome().replace(/\\/g, "/")}/${rel}`;
+  const dir = inApp
+    ? await exec(windows ? "powershell" : "mkdir", windows
+      ? ["-NoProfile", "-NonInteractive", "-Command", `New-Item -ItemType Directory -Force -Path ${psQuote(abs)} | Out-Null`]
+      : ["-p", abs], { on: null })
+    : windows
     ? await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command",
       "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); (New-Item -ItemType Directory -Path (Join-Path $env:TEMP ('herdr-view-' + [guid]::NewGuid()))).FullName"], { on: null })
     : await exec("mktemp", ["-d"], { on: null });
   if (dir.code !== 0) throw new Error(firstLine(dir, "Can't make a temporary folder"));
-  const copy = `${dir.stdout.trim()}/${base(path)}`;
+  const name = base(path);
+  const copy = `${inApp ? abs : dir.stdout.trim().replace(/\\/g, "/")}/${name}`;
   const r = await exec(windows ? "scp.exe" : "scp", ["-B", "-o", "ConnectTimeout=10", "--", `${machine.target}:${path.replace(/[\\*?\[\]]/g, "\\$&")}`, copy], { on: null, timeout: 600000 });
   if (r.code !== 0) throw new Error(firstLine(r, "SCP transfer failed"));
-  return copy;
+  return inApp ? `${rel}/${name}` : copy;
 }
 
 async function saveRemote(path, text, on) {
@@ -975,7 +983,7 @@ export default class Code extends View {
     if (/\.(png|jpe?g|gif|webp|bmp|ico|tiff?)$/i.test(path)) {
       doc.image = true;
       cx.spawn(async cx => {
-        try { doc.shown = await localCopy(path, on); }
+        try { doc.shown = await localCopy(path, on, true); }
         catch (e) { doc.image = false; doc.error = `Can't show this image: ${String(e.message ?? e).slice(0, 160)}`; }
         finally { cx.notify(); }
       });

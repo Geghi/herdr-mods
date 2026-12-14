@@ -6,7 +6,7 @@
 # On a conflict it stops and writes sync/last-error.log.
 cd "$(dirname "$0")/.." || exit 1
 MODS="${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods"
-PAIRS="workbench:code agents-by-repo:my-agents files-to-editor:my-files"
+PAIRS="workbench:code agents-by-repo:my-agents files-to-editor:my-files spaces-pinned:my-spaces"
 log=sync/last-error.log
 copy() { # copy src dst, mirror, without herdr's generated files
   mkdir -p "$2"

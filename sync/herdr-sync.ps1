@@ -5,7 +5,7 @@
 # On a conflict it stops and writes sync\last-error.log.
 Set-Location (Split-Path -Parent $PSScriptRoot)
 $mods = Join-Path ($(if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { "$HOME\.config\herdr-app" })) "mods"
-$pairs = @{ "workbench" = "code"; "agents-by-repo" = "my-agents"; "files-to-editor" = "my-files" }
+$pairs = @{ "workbench" = "code"; "agents-by-repo" = "my-agents"; "files-to-editor" = "my-files"; "spaces-pinned" = "my-spaces" }
 $log = "sync\last-error.log"
 $skip = @("/XF", "gpui-kit.d.ts", "jsconfig.json", "/NFL", "/NDL", "/NJH", "/NJS", "/NP")
 foreach ($k in $pairs.Keys) {
