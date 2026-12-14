@@ -1,6 +1,6 @@
 // A VS Code-style workbench tab: Explorer + editor, Source Control (changes, graph), Compare, Search.
 // Works on this machine and on ssh machines (reads with readTextFile {on}, git and saves through exec there).
-import { View, div, svg, PathBuilder } from "gpui-kit";
+import { View, div, svg, image, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle, ScrollHandle } from "gpui-base";
 import { spaces, panes, focused, run, home, exec, hc, notify, readTextFile, writeTextFile, theme, settings, window as hwin, props, shared, nextCommand, checking } from "herdr";
 import { gitIn, repoRoot, branches, workingChanges, syncState, fetchRemote, pullMerge, pushBranch, stage, unstage, discard, changedFiles, mergeBase, aheadBehind, fileDiff, unifiedRows, splitRows, textAsAdded, commits, fileHistory, layoutGraph, buildTree, relTime, EMPTY_TREE } from "./git.js";
@@ -217,6 +217,22 @@ $destination`, temp, name);
   } finally {
     await ps(`param($temp) if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }`, temp).catch(() => {});
   }
+}
+
+// A path this computer can read: the file itself, or an scp copy in a new temp folder.
+async function localCopy(path, on) {
+  if (!on) return path;
+  const windows = hwin()?.platform === "windows";
+  const machine = await sshMachine(on);
+  const dir = windows
+    ? await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command",
+      "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); (New-Item -ItemType Directory -Path (Join-Path $env:TEMP ('herdr-view-' + [guid]::NewGuid()))).FullName"], { on: null })
+    : await exec("mktemp", ["-d"], { on: null });
+  if (dir.code !== 0) throw new Error(firstLine(dir, "Can't make a temporary folder"));
+  const copy = `${dir.stdout.trim()}/${base(path)}`;
+  const r = await exec(windows ? "scp.exe" : "scp", ["-B", "-o", "ConnectTimeout=10", "--", `${machine.target}:${path.replace(/[\\*?\[\]]/g, "\\$&")}`, copy], { on: null, timeout: 600000 });
+  if (r.code !== 0) throw new Error(firstLine(r, "SCP transfer failed"));
+  return copy;
 }
 
 async function saveRemote(path, text, on) {
@@ -955,6 +971,16 @@ export default class Code extends View {
     if (found >= 0) { this.active = found; if (focus) this.docs[found].state?.focus(); this.persist(); cx.notify(); return; }
     const doc = { kind: "file", path, on, state: null, disk: null, base: null, dirty: false, error: null, conflict: false, saving: false, confirmClose: false, crlf: false };
     this.docs.push(doc); this.active = this.docs.length - 1; this.persist();
+    // Raster images are shown, not read as text.
+    if (/\.(png|jpe?g|gif|webp|bmp|ico|tiff?)$/i.test(path)) {
+      doc.image = true;
+      cx.spawn(async cx => {
+        try { doc.shown = await localCopy(path, on); }
+        catch (e) { doc.image = false; doc.error = `Can't show this image: ${String(e.message ?? e).slice(0, 160)}`; }
+        finally { cx.notify(); }
+      });
+      cx.notify(); return;
+    }
     cx.spawn(async cx => {
       try {
         const text = await readTextFile(path, { on });
@@ -967,6 +993,18 @@ export default class Code extends View {
       finally { cx.notify(); }
     });
     cx.notify();
+  }
+
+  openExternal(path, on, cx) {
+    cx.spawn(async cx => {
+      try {
+        path = await localCopy(path, on);
+        const r = hwin()?.platform === "windows"
+          ? await exec("powershell", ["-NoProfile", "-Command", "Invoke-Item -LiteralPath " + psQuote(path)], { on: null })
+          : await exec("sh", ["-c", 'xdg-open "$1" >/dev/null 2>&1 &', "code", path], { on: null });
+        if (r.code) throw new Error(r.stderr);
+      } catch (e) { this.message = `Can't open ${base(path)}: ${String(e.message ?? e).slice(0, 120)}`; cx.notify(); }
+    });
   }
 
   load(doc, text) {
@@ -2359,7 +2397,10 @@ export default class Code extends View {
         button("q-save", "Save", cx => { doc.closeAfter = true; this.save(i, cx, false); }, true),
         button("q-discard", "Don't save", () => this.drop(doc)),
         button("q-cancel", "Cancel", () => { doc.confirmClose = false; })])))
-      .child(doc.error ? div().p(16).text_color(t.dim).child(doc.error)
+      .child(doc.image ? div().flex_1().min_h(0).p(16).flex().items_center().justify_center().overflow_hidden()
+          .child(doc.shown ? image(doc.shown).max_w_full().max_h_full() : div().text_color(t.dim).child("Loading…"))
+        : doc.error ? v_flex().p(16).gap(8).items_start().child(div().text_color(t.dim).child(doc.error))
+          .child(this.btn(t, "f-external", "Open with system app", cx => this.openExternal(doc.path, doc.on, cx), { strong: true, h: 24 }))
         : !doc.state ? div().p(16).text_color(t.dim).child("Loading…")
         : Editor.new(doc.state).flex_1().min_h(0));
   }
