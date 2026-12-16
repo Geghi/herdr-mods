@@ -74,6 +74,10 @@ the space you are in, on this computer or on an ssh machine.
 - **Ctrl+ù** (and Ctrl+/) toggles a line comment on the line or the selected lines: `//`, `#`, `--`,
   `<!-- -->` or `/* */` by file type, at the lines' common indent; all commented lines are
   uncommented instead.
+- **Ctrl+Shift+I** or **Shift+Alt+F** (or "Format JSON document" in the palette) re-indents a JSON or
+  JSONC file, keeping comments and values as written; an invalid file is left alone and the status
+  bar says why. "Format on save: off/on" in the status bar (JSON files only, off by default) does the
+  same on every save.
 - Keys while the Editor has focus: Ctrl+S save, Ctrl+W or Ctrl+F4 close the open file (not the
   tab), Ctrl+B toggle the sidebar. Showing the tab focuses the active document automatically, so
   Ctrl+F4 works right after opening.

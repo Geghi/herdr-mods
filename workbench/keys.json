@@ -19,6 +19,8 @@
     "ctrl-shift-f": "code.search",
     "ctrl-p": "code.quickopen",
     "ctrl-ù": "code.comment",
-    "ctrl-/": "code.comment"
+    "ctrl-/": "code.comment",
+    "ctrl-shift-i": "code.format",
+    "alt-shift-f": "code.format"
   }
 }
