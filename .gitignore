@@ -5,3 +5,5 @@ jsconfig.json
 *.sync.*
 *.herdr-save-*
 sync/last-error.log
+sync/applied
+sync/backup/

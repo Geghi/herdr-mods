@@ -21,6 +21,7 @@ Clone the repo on each machine and run `sync/herdr-sync.ps1` or `sync/herdr-sync
 minutes. They copy the live mods from `~/.config/herdr-app/mods` into the repo, commit,
 `pull --rebase` and push, then copy the result back so herdr hot-reloads it. (Linking the folders
 instead doesn't work: herdr's hot reload doesn't see changes behind a junction or symlink.)
-On a conflict they stop and write `sync/last-error.log` instead of pushing.
+A mod folder this machine has not synced before takes the repository's version; the local one is
+saved in `sync/backup/`. On a conflict they stop and write `sync/last-error.log` instead of pushing.
 
 The screenshots in each folder are taken from this repository.
