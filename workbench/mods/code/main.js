@@ -1174,6 +1174,10 @@ export default class Code extends View {
   // opts: { actions(f) -> buttons shown on hover, menu(f) -> [{label, run, danger}] for the ⋯ menu, flat }
   changeTree(t, prefix, files, makeDiff, opts = {}) {
     const rows = [], active = this.docs[this.active];
+    const rowMenu = (id, items) => v_flex().mx(8).my(2).p(4).flex_none().rounded(7).bg(t.popover ?? t.raised).border_1().border_color(t.border)
+      .children(items.map((m, n) => h_flex().id(`${id}-m${n}`).h(26).px(8).items_center().rounded(5).cursor_pointer().text_size(12)
+        .text_color(m.danger ? t.ansi1 : t.foreground).hover(s => s.bg(t.hover))
+        .on_click((_e, cx) => { this.rowMenu = null; m.run(cx); cx.notify(); }).child(m.label)));
     const fileRow = (f, depth, dir) => {
       const spec = makeDiff(f), key = `${spec.from}|${spec.to}|${f.path}`, id = `${prefix}-f-${f.path}`;
       const selected = active?.kind === "diff" && active.key === key, hovered = this.hover === id;
@@ -1197,10 +1201,7 @@ export default class Code extends View {
         .when(!tools && f.add > 0, el => el.child(div().text_size(10).text_color(t.ansi2).child(`+${f.add}`)))
         .when(!tools && f.del > 0, el => el.child(div().text_size(10).text_color(t.ansi1).child(`−${f.del}`)))
         .child(div().w(14).flex_none().text_right().text_size(11).font_weight(700).text_color(this.statusColor(t, f.status)).child(f.untracked ? "U" : f.status)));
-      if (menuOpen && opts.menu) rows.push(v_flex().mx(8).my(2).p(4).flex_none().rounded(7).bg(t.popover ?? t.raised).border_1().border_color(t.border)
-        .children(opts.menu(f).map((m, n) => h_flex().id(`${id}-m${n}`).h(26).px(8).items_center().rounded(5).cursor_pointer().text_size(12)
-          .text_color(m.danger ? t.ansi1 : t.foreground).hover(s => s.bg(t.hover))
-          .on_click((_e, cx) => { this.rowMenu = null; m.run(cx); cx.notify(); }).child(m.label))));
+      if (menuOpen && opts.menu) rows.push(rowMenu(id, opts.menu(f)));
     };
     if (opts.flat) {
       for (const f of [...files].sort((a, b) => a.path.localeCompare(b.path))) {
@@ -1212,13 +1213,17 @@ export default class Code extends View {
     const walk = (node, depth) => {
       const dirs = [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name));
       for (const d of dirs) {
-        const key = `${prefix}:${d.path}`, closed = this.collapsed.has(key);
-        rows.push(h_flex().id(`${prefix}-d-${d.path}`).h(24).flex_none().pl(8 + depth * 14).pr(8).gap(5).items_center().rounded(5).cursor_pointer()
-          .hover(s => s.bg(t.hover))
+        const key = `${prefix}:${d.path}`, closed = this.collapsed.has(key), id = `${prefix}-d-${d.path}`;
+        const menuOpen = this.rowMenu?.id === id;
+        rows.push(h_flex().id(id).h(24).flex_none().pl(8 + depth * 14).pr(8).gap(5).items_center().rounded(5).cursor_pointer()
+          .when(menuOpen, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+          .on_hover((on, cx) => { if (on) this.hover = id; else if (this.hover === id) this.hover = null; cx.notify(); })
           .on_click((_e, cx) => { closed ? this.collapsed.delete(key) : this.collapsed.add(key); cx.notify(); })
           .child(svg(`mods/code/chevron-${closed ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim))
           .child(svg("mods/code/folder.svg").size(13).flex_none().text_color(t.accent))
-          .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(d.name)));
+          .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(d.name))
+          .when((this.hover === id || menuOpen) && Boolean(opts.dirMenu), el => el.child(this.iconBtn(t, `${id}-more`, "more", "More actions", () => { this.rowMenu = menuOpen ? null : { id }; }))));
+        if (menuOpen && opts.dirMenu) rows.push(rowMenu(id, opts.dirMenu(d.path)));
         if (!closed) walk(d, depth + 1);
       }
       for (const f of [...node.files].sort((a, b) => a.name.localeCompare(b.name))) fileRow(f, depth, null);
@@ -1940,6 +1945,10 @@ export default class Code extends View {
         { label: "Copy full path", run: cx => { cx.write_to_clipboard(`${this.repo.root}/${f.path}`); this.work.note = "Copied full path"; } },
       ];
     };
+    const dirMenu = path => [
+      { label: "Add folder to .gitignore", run: cx => this.ignore(`/${path}/`, cx) },
+      { label: "Copy path", run: cx => { cx.write_to_clipboard(path); this.work.note = `Copied ${path}`; } },
+    ];
     const sectionHeader = (id, title, count, buttons) => h_flex().id(id).h(28).flex_none().px(8).gap(4).items_center().rounded(5).cursor_pointer()
       .hover(s => s.bg(t.hover))
       .on_hover((on, cx) => { if (on) this.hover = id; else if (this.hover === id) this.hover = null; cx.notify(); })
@@ -1952,7 +1961,7 @@ export default class Code extends View {
     const unstageOne = f => cx => this.gitAction("Unstage", git => unstage(git, [f.path], w.hasHead), cx);
     const stageOne = f => cx => this.gitAction("Stage", git => stage(git, [f.path]), cx);
     const stagedRows = this.repo ? this.changeTree(t, "s", w.staged, f => this.workDiff(f, true), {
-      flat,
+      flat, dirMenu,
       actions: f => [
         ...(f.status !== "D" ? [this.iconBtn(t, `s-open-${f.path}`, "file", "Open file", openFile(f))] : []),
         this.iconBtn(t, `s-unstage-${f.path}`, "minus", "Unstage", unstageOne(f)),
@@ -1964,7 +1973,7 @@ export default class Code extends View {
       ],
     }) : [];
     const workRows = this.repo ? this.changeTree(t, "u", w.unstaged, f => this.workDiff(f, false), {
-      flat,
+      flat, dirMenu,
       actions: f => [
         ...(f.status !== "D" ? [this.iconBtn(t, `u-open-${f.path}`, "file", "Open file", openFile(f))] : []),
         this.iconBtn(t, `u-discard-${f.path}`, "discard", f.untracked ? "Delete file" : "Discard changes", cx => this.askDiscard([f], cx)),

@@ -36,7 +36,8 @@ the space you are in, on this computer or on an ssh machine.
     sections, shown as a folder tree or a flat list. Each row shows a status letter (M/A/D/R/U)
     and +/− counts. Hovering a row shows open / discard / stage-or-unstage buttons. A ⋯ menu adds
     "Add to .gitignore", "Add folder to .gitignore", "Ignore all *.ext files", "Copy path" and
-    "Copy full path". Discarding asks for confirmation in a red banner.
+    "Copy full path". A folder row in the tree has its own ⋯ menu
+    ("Add folder to .gitignore", "Copy path"). Discarding asks for confirmation in a red banner.
     Under them, **GRAPH** (collapsible, drag its top edge to resize): one row per commit with graph
     lanes and ref badges, a This branch / All branches switch, Fetch, ↓ Pull, ↑ Push and Refresh in its
     header. Clicking a commit expands its changed files under it; clicking a file opens that commit's
