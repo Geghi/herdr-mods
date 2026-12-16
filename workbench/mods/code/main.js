@@ -7,6 +7,7 @@ import { gitIn, repoRoot, branches, workingChanges, syncState, fetchRemote, pull
 import { fileIcon } from "./icons.js";
 import { searchFiles, listFiles, fuzzy } from "./search.js";
 import { languageOf } from "./langs.js";
+import { formatJson, sameSpot } from "./format.js";
 
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", cjs: "js", toml: "yaml", yml: "yaml", jsonc: "json", svelte: "html", vue: "html", htm: "html", md: "markdown" };
 const NAMES = { js: "JavaScript", ts: "TypeScript", tsx: "TypeScript JSX", jsx: "JavaScript JSX", py: "Python", rs: "Rust", go: "Go", json: "JSON", md: "Markdown", html: "HTML", css: "CSS", yaml: "YAML", yml: "YAML", toml: "TOML", sh: "Shell", php: "PHP", java: "Java", kt: "Kotlin", c: "C", h: "C", cpp: "C++", cs: "C#", rb: "Ruby", sql: "SQL", dart: "Dart", swift: "Swift" };
@@ -378,6 +379,7 @@ export default class Code extends View {
         else if (c === "search") this.openSearch(cx);
         else if (c === "quickopen") this.openQuickOpen(cx);
         else if (c === "comment") this.toggleComment(cx);
+        else if (c === "format") this.format(cx);
         else if (c === "explorer") this.sidebar = !this.sidebar;
         else if (c === "focus") { const d = this.docs[this.active]; if (d?.state) d.state.focus(); else this.handle.focus(); }
         cx.notify();
@@ -1025,7 +1027,7 @@ export default class Code extends View {
       syntax: { keyword: t.ansi5, string: t.ansi2, "string.escape": t.ansi6, comment: t.dim, function: t.ansi4, type: t.ansi3,
         number: t.ansi1, constant: t.ansi6, boolean: t.ansi1, operator: t.ansi6, punctuation: t.muted, variable: t.foreground,
         heading: t.ansi4, strong: t.ansi3, emphasis: t.ansi5, code: t.ansi2, quote: t.dim, list: t.ansi5, link: t.ansi6 } });
-    doc.disk = text; doc.crlf = text.includes("\r\n");
+    doc.disk = text; doc.crlf = text.includes("\r\n"); doc.indent = tabs ? "\t" : four ? "    " : "  ";
     doc.base = doc.state.value(); doc.dirty = false; doc.conflict = false; doc.error = null;
     if (doc.pendingSel) { this.selectAt(doc, doc.pendingSel); doc.pendingSel = null; }
     doc.state.on("change", (_e, cx) => {
@@ -1037,6 +1039,7 @@ export default class Code extends View {
   save(i, cx, force) {
     const doc = this.docs[i];
     if (doc?.kind !== "file" || !doc.state || doc.saving) return;
+    const unformatted = localStorage.getItem("formatOnSave") === "on" && languageOf(doc.path)[0] === "json" ? this.reformat(doc) : null;
     let text = doc.state.value();
     if (doc.crlf && !text.includes("\r")) text = text.replace(/\n/g, "\r\n");
     doc.saving = true; doc.conflict = false; this.message = null; cx.notify();
@@ -1049,7 +1052,7 @@ export default class Code extends View {
         if (doc.on) await saveRemote(doc.path, text, doc.on);
         else await writeTextFile(doc.path, text, force ? await readTextFile(doc.path) : doc.disk);
         doc.disk = text; doc.base = doc.state.value(); doc.dirty = false; doc.confirmClose = false;
-        this.message = `Saved ${base(doc.path)}`;
+        this.message = `Saved ${base(doc.path)}${unformatted ? ` (not formatted: ${unformatted})` : ""}`;
         if (doc.closeAfter) this.drop(doc);
         this.loadWork(cx);
       } catch (e) {
@@ -1057,6 +1060,28 @@ export default class Code extends View {
         else this.message = `Couldn't save: ${String(e.message ?? e).slice(0, 200)}`;
       } finally { doc.saving = false; doc.closeAfter = false; cx.notify(); }
     });
+  }
+
+  // Formats the editor's text in place (undoable). Returns why it couldn't, or null.
+  reformat(doc) {
+    const st = doc.state, text = st.value();
+    let out;
+    try { out = formatJson(text, doc.indent); }
+    catch (e) { return String(e.message ?? e).slice(0, 120); }
+    if (out === text.replace(/\r\n/g, "\n")) return null;
+    const at = sameSpot(text, out, st.selected_range().start);
+    st.set_selected_range({ start: 0, end: text.length });
+    st.replace(out);
+    st.set_selected_range({ start: at, end: at });
+    return null;
+  }
+
+  format(cx) {
+    const doc = this.docs[this.active];
+    if (doc?.kind !== "file" || !doc.state) return;
+    const why = languageOf(doc.path)[0] !== "json" ? "only JSON files are supported." : this.reformat(doc);
+    this.message = why && `Couldn't format: ${why}`;
+    doc.state.focus(); cx.notify();
   }
 
   reload(i, cx, onlyIfClean = false) {
@@ -2553,6 +2578,9 @@ ${e?.stack ?? ""}`); }
         .child(div().child(fdoc.crlf ? "CRLF" : "LF"))
         .child(div().child("UTF-8"))
         .child(div().child(languageOf(fdoc.path)[1]))
+        .when(languageOf(fdoc.path)[0] === "json", el => el.child(div().id("st-fos").px(8).rounded(4).cursor_pointer().hover(s => s.bg(t.raised))
+          .on_click((_e, cx) => { localStorage.setItem("formatOnSave", localStorage.getItem("formatOnSave") === "on" ? "off" : "on"); cx.notify(); })
+          .child(`Format on save: ${localStorage.getItem("formatOnSave") === "on" ? "on" : "off"}`)))
         .child(div().id("st-save").px(8).rounded(4).cursor_pointer().bg(fdoc.dirty ? t.solid : t.raised).text_color(fdoc.dirty ? t.solid_foreground : t.muted)
           .on_click((_e, cx) => this.save(this.active, cx, false)).child(fdoc.dirty ? "Save" : "Saved")));
 

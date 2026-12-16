@@ -44,6 +44,11 @@
       "title": "Toggle line comment",
       "command": "code.comment",
       "words": "comment editor ctrl+/"
+    },
+    {
+      "title": "Format JSON document",
+      "command": "code.format",
+      "words": "prettify pretty print indent editor"
     }
   ],
   "focusable": true
