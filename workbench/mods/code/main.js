@@ -344,6 +344,13 @@ export default class Code extends View {
     this.findInput.on("submit", (_e, cx) => { this.jumpHit(1); cx.notify(); });
     this.findInput.on("focus", (_e, cx) => { this.find.focused = true; cx.notify(); });
     this.findInput.on("blur", (_e, cx) => { this.find.focused = false; cx.notify(); });
+    // Find inside the open file (Ctrl+F in the editor).
+    this.ff = { open: false, query: "", at: 0, hits: [], doc: null, text: null, q: null, focused: false, back: false };
+    this.ffInput = InputState.new({ placeholder: "Find" });
+    this.ffInput.on("change", (_e, cx) => { this.ff.query = this.ffInput.value(); this.ffJump(0, true); cx.notify(); });
+    this.ffInput.on("submit", (_e, cx) => { const back = this.ff.back; this.ff.back = false; this.ffJump(back ? -1 : 1, false); cx.notify(); });
+    this.ffInput.on("focus", (_e, cx) => { this.ff.focused = true; cx.notify(); });
+    this.ffInput.on("blur", (_e, cx) => { this.ff.focused = false; cx.notify(); });
     this.handle = cx.focus_handle();
     this.branchMenu = false;
     this.branchFilter = InputState.new({ placeholder: "Switch to branch…" });
@@ -378,6 +385,11 @@ export default class Code extends View {
         else if (c === "pull" || c === "push" || c === "sync" || c === "fetch") this.remoteOp(c, cx);
         else if (c === "search") this.openSearch(cx);
         else if (c === "quickopen") this.openQuickOpen(cx);
+        else if (c === "find") this.findCommand(cx);
+        else if (c === "findnext" || c === "findprev") {
+          if (this.activeDiff()) this.jumpHit(c === "findprev" ? -1 : 1);
+          else { if (!this.ff.open) this.ffOpen(); this.ffJump(c === "findprev" ? -1 : 1, false, true); }
+        }
         else if (c === "comment") this.toggleComment(cx);
         else if (c === "format") this.format(cx);
         else if (c === "explorer") this.sidebar = !this.sidebar;
@@ -2284,11 +2296,82 @@ export default class Code extends View {
     this.message = `Copied ${lines.length} line${lines.length === 1 ? "" : "s"}`;
   }
 
+  // ---- find inside the open file ----
+  fileDoc() {
+    const d = this.docs[this.active];
+    return d?.kind === "file" && d.state ? d : null;
+  }
+
+  // Ctrl+F: the diff's find bar on a diff, the file's own on a file.
+  findCommand(cx) {
+    if (this.activeDiff()) { this.find.open = true; this.find.rows = null; this.findInput.focus(); }
+    else if (this.fileDoc()) this.ffOpen();
+  }
+
+  ffOpen() {
+    const doc = this.fileDoc(), f = this.ff;
+    if (!doc) return;
+    // Like VS Code: a one-line selection becomes the search text.
+    const r = doc.state.selected_range(), sel = r.end > r.start && r.end - r.start < 200 ? doc.state.value().slice(r.start, r.end) : "";
+    if (sel && !sel.includes("\n")) { f.query = sel; this.ffInput.set_value(sel); }
+    f.open = true; f.q = null;
+    this.ffInput.focus();
+  }
+
+  ffHits(doc) {
+    const f = this.ff, q = f.open ? f.query : "";
+    if (!q || !doc?.state) return [];
+    const text = doc.state.value();
+    if (f.doc !== doc || f.text !== text || f.q !== q) {
+      const hay = text.toLowerCase(), nq = q.toLowerCase(), hits = [];
+      for (let i = hay.indexOf(nq); i >= 0 && hits.length < 20000; i = hay.indexOf(nq, i + nq.length)) hits.push(i);
+      f.hits = hits; f.doc = doc; f.text = text; f.q = q;
+    }
+    return f.hits;
+  }
+
+  // Selects the next/previous match (or the first one after the cursor), so the editor scrolls to it.
+  ffJump(step, fromCursor, toEditor) {
+    const doc = this.fileDoc(), f = this.ff;
+    if (!doc) return;
+    const hits = this.ffHits(doc);
+    if (!hits.length) return;
+    if (fromCursor) { const s = doc.state.selected_range().start, k = hits.findIndex(h => h >= s); f.at = k < 0 ? 0 : k; }
+    else f.at = (f.at + step + hits.length) % hits.length;
+    doc.state.set_selected_range({ start: hits[f.at], end: hits[f.at] + f.query.length });
+    doc.state.focus();
+    if (f.open && !toEditor) this.ffInput.focus();
+  }
+
+  ffClose() {
+    this.ff.open = false;
+    const doc = this.fileDoc();
+    if (doc) doc.state.focus(); else this.handle.focus();
+  }
+
+  ffBar(t, hits) {
+    const f = this.ff;
+    return h_flex().id("ff-bar").absolute().top(6).right(18).h(32).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).pl(10).pr(4).gap(4).items_center().rounded(8).bg(t.popover).border_1().border_color(f.focused ? t.accent : t.border).text_size(12)
+      .child(div().id("ff-input").w(200).h_full().flex().items_center().cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(Input.new(this.ffInput).h_full().text_size(12).text_color(t.foreground)))
+      .child(div().w(58).text_right().text_size(11).text_color(f.query && !hits.length ? t.ansi1 : t.dim).child(f.query ? (hits.length ? `${Math.min(f.at, hits.length - 1) + 1}/${hits.length}` : "0 results") : ""))
+      .child(this.btn(t, "ff-prev", "↑", cx => { this.ffJump(-1, false); }, { h: 24, px: 7, bg: t.popover }))
+      .child(this.btn(t, "ff-next", "↓", cx => { this.ffJump(1, false); }, { h: 24, px: 7, bg: t.popover }))
+      .child(this.btn(t, "ff-close", "×", () => this.ffClose(), { h: 24, px: 7, bg: t.popover }));
+  }
+
   diffKey(e, cx) {
     const doc = this.activeDiff();
     const m = e.modifiers, mod = (m.control || m.platform) && !m.alt && !m.shift, k = e.key.toLowerCase();
     const done = () => { cx.stop_propagation(); cx.notify(); };
-    if (!doc) return;
+    if (!doc) {
+      if (!this.fileDoc()) return;
+      if (mod && k === "f") { this.ffOpen(); return done(); }
+      if (!this.ff.open) return;
+      if (k === "f3") { this.ffJump(m.shift ? -1 : 1, false); return done(); }
+      if (k === "escape") { this.ffClose(); return done(); }
+      if (k === "enter" && m.shift && this.ff.focused) this.ff.back = true;
+      return;
+    }
     if (mod && k === "f") { this.find.open = true; this.find.rows = null; this.findInput.focus(); return done(); }
     if (k === "f3") { this.jumpHit(m.shift ? -1 : 1); return done(); }
     if (k === "escape" && this.find.open) { this.find.open = false; this.handle.focus(); return done(); }
@@ -2444,7 +2527,9 @@ export default class Code extends View {
         : doc.error ? v_flex().p(16).gap(8).items_start().child(div().text_color(t.dim).child(doc.error))
           .child(this.btn(t, "f-external", "Open with system app", cx => this.openExternal(doc.path, doc.on, cx), { strong: true, h: 24 }))
         : !doc.state ? div().p(16).text_color(t.dim).child("Loading…")
-        : Editor.new(doc.state).flex_1().min_h(0));
+        : v_flex().flex_1().min_h(0).relative()
+          .child(Editor.new(doc.state).flex_1().min_h(0))
+          .when(this.ff.open && this.docs[i] === doc, el => el.child(this.ffBar(t, this.ffHits(doc)))));
   }
 
   tabTitle(d) {
